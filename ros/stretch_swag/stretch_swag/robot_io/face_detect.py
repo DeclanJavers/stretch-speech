@@ -74,10 +74,31 @@ class FaceDetect(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(Image, p("image_topic", "/camera/color/image_raw"), self.on_image,
                                  qos_profile_sensor_data)
+        # depth (aligned to the colour image, mm): the face's real distance; the face's size is the fallback
+        self.depth, self.depth_t = None, 0.0
+        self.create_subscription(Image, p("depth_topic", "/camera/aligned_depth_to_color/image_raw"),
+                                 self.on_depth, qos_profile_sensor_data)
         self.pub = self.create_publisher(String, "/swag/faces", 10)
         self.debug_pub = self.create_publisher(Image, "/swag/camera_debug", 2)
         self.create_timer(1.0, self.publish_empty_if_stale)
         self.get_logger().info(f"Face detection up (YuNet + SFace, OpenCV {cv2.__version__}, rotate={self.rotate})")
+
+    def on_depth(self, msg: Image) -> None:
+        if msg.encoding in ("16UC1", "mono16"):
+            self.depth = np.frombuffer(msg.data, np.uint16).reshape(msg.height, msg.width)
+            self.depth_t = time.time()
+
+    def depth_at(self, u: float, v: float, half: float, w: int, h: int) -> float | None:
+        """Median depth (m) in a small window around pixel (u, v) of the colour image, or None."""
+        d = self.depth
+        if d is None or time.time() - self.depth_t > 0.5:
+            return None
+        sy, sx = d.shape[0] / h, d.shape[1] / w                  # depth may be a different resolution
+        r = max(2, int(half * sx))
+        x0, y0 = int(u * sx), int(v * sy)
+        patch = d[max(0, y0 - r):y0 + r + 1, max(0, x0 - r):x0 + r + 1]
+        good = patch[(patch > 200) & (patch < 8000)]
+        return float(np.median(good)) / 1000.0 if good.size > 5 else None
 
     def on_image(self, msg: Image) -> None:
         now = time.time()
@@ -109,18 +130,22 @@ class FaceDetect(Node):
             if bw < self.min_face_px:
                 missed.append(f"{score:.2f} tiny {int(bw)}px")
                 continue
-            distance = (fx + fy) / 2 * self.face_width_m / bw
+            u, v = unrotate(x + bw / 2, y + bh / 2, self.rotate, w, h)
+            by_size = (fx + fy) / 2 * self.face_width_m / bw
+            by_depth = self.depth_at(u, v, bw / 4, w, h)
+            # trust the depth camera when it roughly agrees it's a face-sized thing there (not the wall behind)
+            distance = by_depth if by_depth is not None and 0.5 * by_size < by_depth < 1.6 * by_size else by_size
+            src = "depth" if distance is by_depth else "size"
             if distance > self.max_distance:
                 missed.append(f"{score:.2f} far {distance:.1f}m")
                 continue
-            u, v = unrotate(x + bw / 2, y + bh / 2, self.rotate, w, h)
             ray = np.array([(u - cx) / fx, (v - cy) / fy, 1.0])
             point = ray / np.linalg.norm(ray) * distance             # camera optical frame
             where = self.locator.describe(msg.header.frame_id, point, msg.header.stamp)
             if where is None:
                 missed.append(f"{score:.2f} no TF")
                 continue
-            seen.append(f"{score:.2f} at {distance:.1f}m")
+            seen.append(f"{score:.2f} at {distance:.2f}m ({src}; size says {by_size:.2f})")
             crop = self.recognizer.alignCrop(img, f)
             emb = self.recognizer.feature(crop).ravel()
             emb = emb / (np.linalg.norm(emb) + 1e-9)
