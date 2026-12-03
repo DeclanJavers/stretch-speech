@@ -15,10 +15,10 @@ bags stand at calibrated slots along each lane. Step by step:
      over the tucked-in gripper); re-check after a long drive
   4. the bags stand at calibrated slots (`first_slot_m` from the edge, then every `slot_pitch_m`);
      the robot counts what it took from each lane (restart = full lanes): reach for the next slot
-  5. arm out above the loops, down around them, close all the way; lift 1 cm: did the fingers stop
-     on something? Yes: lift, pull in, turn away from the table. No: open, pull in, look again
-  Two misses at a slot: try the next one back. Everything is positioned from the markers only.
-  Height limit: the lift reaches ~1.1 m, so the loops' top must be below ~0.93 m (low table).
+  5. trust the calibration: lift above the bags' top, arm out, down to `grip_depth_m` below the top,
+     close, lift all the way, arm in, turn away from the table. No retries, no grasp check.
+  Everything is positioned from the markers only.
+  Height limit: the lift reaches ~1.1 m, so the bags' top must be below ~0.90 m (low table).
 
 Grasp tested in MuJoCo: tolerates ~±4 cm along the table and -4/+2 cm in reach. Geometry below is
 Stretch SE3 (from the MuJoCo model) + our bag design; measure the real table and set the parameters
@@ -311,57 +311,45 @@ class Picker:
             self.arm.move(**LOOK_AHEAD)                   # look for faces again
 
     def _pick(self, item: str) -> dict:
+        """Align with the lane, then trust the calibration: reach to the counter's slot, down, grab,
+        up, back in. No retries and no checking: the counter moves on to the next slot."""
         r = self.approach(item)
         if not r["success"]:
             return r
-        # no colours: the bags stand at calibrated slots; take the lane's first slot not yet emptied
         k = self.next_slot.get(item, 0)
-        for attempt in (1, 2, 3):
-            if k >= self.slots:
-                break
-            bag = (self.marker_to_edge - self.first_slot - k * self.slot_pitch, 0.0)
-            self.log(f"slot {k + 1}: {self.first_slot + k * self.slot_pitch:.2f} m in from the edge")
-            r = self.reach_for(item, *bag)
-            if not r["success"]:
-                self.arm.move(**READY)
-                self.leave()
-                return r
-            self.log(f"attempt {attempt}: reaching {r['reach']:.2f} m")
-            g = self.grasp(r["reach"])
-            if not g["success"]:
-                return g
-            if g["holding"]:
-                self.taken[item] = bag
-                self.next_slot[item] = k + 1
-                self.arm.move(lift=LIFT_MAX)
-                self.leave()
-                self.log(f"holding the {item} bag")
-                return {"success": True, "reason": ""}
-            # missed: open, straight up, tuck in; the 2nd miss moves on to the next slot (already empty?)
-            if attempt >= 2:
-                k += 1
-            self.arm.move(gripper=GRASP_OPEN)
-            self.arm.move(lift=self.lift_at(self.loops_z + 0.12))
-            self.arm.move(arm=0.0)
-        self.arm.move(**READY)
+        if k >= self.slots:
+            self.arm.move(**READY)
+            self.leave()
+            return self.fail(f"the {item} lane is empty (all {self.slots} slots taken)")
+        bag = (self.marker_to_edge - self.first_slot - k * self.slot_pitch, 0.0)
+        self.log(f"slot {k + 1}: {self.first_slot + k * self.slot_pitch:.2f} m in from the edge")
+        r = self.reach_for(item, *bag)
+        if not r["success"]:
+            self.arm.move(**READY)
+            self.leave()
+            return r
+        g = self.grasp(r["reach"])
+        if not g["success"]:
+            return g
+        self.taken[item] = bag
+        self.next_slot[item] = k + 1
         self.leave()
-        return self.fail("the gripper closed on nothing")
+        self.log(f"picked the {item} bag from slot {k + 1}")
+        return {"success": True, "reason": ""}
 
     def grasp(self, reach: float) -> dict:
-        """Out at a safe height, just above the loops, slowly around them, close, lift 1 cm.
-        {"holding": bool} or a failure."""
+        """Above the bag's top, arm out, down to grip_depth below the top, close, straight up, arm in."""
         top = self.loops_z
-        for step in ({"lift": self.lift_at(top + 0.12)}, {"arm": reach}, {"lift": self.lift_at(top + 0.02)},
+        for step in ({"lift": self.lift_at(top + 0.10)}, {"arm": reach},
                      {"lift": self.lift_at(top - self.grip_depth)}, {"gripper": GRASP_CLOSE},
-                     {"lift": self.lift_at(top + 0.01)}):
+                     {"lift": LIFT_MAX}, {"arm": 0.0}):
+            self.log(f"  {step}")
             r = self.arm.move(**step)
             if not r["success"]:
                 return self.fail(r["reason"])
-        time.sleep(0.3)
         grip = self.arm.position("gripper")
-        holding = grip is None or grip > self.holding_above
-        self.log(f"gripper at {grip if grip is not None else float('nan'):.3f} -> {'holding' if holding else 'empty'}")
-        return {"success": True, "reason": "", "holding": holding}
+        self.log(f"gripper at {grip if grip is not None else float('nan'):.3f} (for information only)")
+        return {"success": True, "reason": ""}
 
     def drive_exactly(self, distance: float) -> None:
         """Straight forward/back by `distance` on odometry, correcting any overshoot once."""
