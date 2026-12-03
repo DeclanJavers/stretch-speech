@@ -76,7 +76,7 @@ def generate_launch_description():
         # --- perception: exactly the real robot's chain from the camera on ---
         Node(package="stretch_swag", executable="face_detect", output="screen", condition=stack),
         Node(package="stretch_swag", executable="bag_detect", output="screen", condition=stack,
-             parameters=[{"table_height_m": 0.48, "bag_width_m": 0.16, "bag_depth_m": 0.10, "bag_height_m": 0.22}]),
+             parameters=[{"table_height_m": 0.48, "bag_width_m": 0.15, "bag_depth_m": 0.15, "bag_height_m": 0.18}]),
         Node(package="stretch_swag", executable="aruco_detect", name="lane_markers", output="screen", condition=stack,
              parameters=[{"default_length_mm": 100.0, "debug_image": False, "max_hz": 10.0}],
              remappings=[("/aruco/marker_array", "/swag/lane_markers")]),
@@ -94,8 +94,10 @@ def generate_launch_description():
             "pickup_success": c["pickup_success"], "seed": c["seed"],
             "safety_source": "scan",                      # MuJoCo's simulated lidar on /scan_filtered
             "pick_mode": c["pick_mode"], "stock": "pen:2,shirt:2,plushie:2", "table_dir_deg": 180.0,
-            # the sim table (sim/mujoco_world.py): loops' top 0.48 + 0.22 + 0.08 m up; markers 0.45 m behind the edge
-            "handle_top_m": 0.78, "marker_to_edge_m": 0.45, "first_slot_m": 0.08, "slot_pitch_m": 0.13,
+            # the sim table (sim/mujoco_world.py): bags' top 0.48 + 0.18 m up; markers 0.45 m behind the edge;
+            # no handles: the top tapers in, so the gripper pinches it closed over the bag's middle
+            "handle_top_m": 0.66, "marker_to_edge_m": 0.45, "first_slot_m": 0.10, "slot_pitch_m": 0.17,
+            "grasp_offset_m": 0.0,
             "mute_while_speaking": c["auto_reply"],       # typing in chat_console: never drop lines
         }]),
     ])

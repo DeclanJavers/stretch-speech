@@ -40,7 +40,10 @@ You talk out loud with visitors, so keep every reply to one or two short sentenc
 # Free-form replies + optional tools scored 64%: the model attached fetch_item to almost every
 # reply ("Which item would you like?" + fetch_item). With a say_to_visitor tool it scored 79%.
 SPEECH_NOTE = ("The visitor's words come from speech recognition. They can arrive before the visitor has finished "
-               "speaking, and can contain errors (\"tea shirt\" means t-shirt).")
+               "speaking, and can contain errors (\"tea shirt\" means t-shirt). You are in a busy room: the "
+               "microphone also picks up other people talking nearby. If words don't fit the conversation (a "
+               "different topic, talk about someone else), they are probably background chatter: ignore them and "
+               "don't act on them.")
 RULES = {
     "say_to_visitor": "- say_to_visitor: to answer or ask something. Use this when they only tell you their name, say "
                       "hi, or ask a question; then ask which item they'd like (they choose, not you).",
@@ -251,7 +254,7 @@ def render_chat(events: list[Event], registry: Registry, robot: RobotState, pid:
             messages.append({"role": "assistant", "content": None, "tool_calls": [{
                 "id": call_id, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}]})
             if tool == "say_to_visitor":
-                messages.append({"role": "tool", "tool_call_id": call_id, "content": "Said."})
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": "(spoken out loud)"})
             else:
                 open_call = (e, [])
         elif e.kind in ("state", "skill") and open_call:

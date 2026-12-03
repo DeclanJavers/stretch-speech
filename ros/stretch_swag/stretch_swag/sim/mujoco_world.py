@@ -182,16 +182,19 @@ def build_model(scene_xml: str, people: list[dict], card_dir: str) -> mujoco.MjM
 TABLE_CENTER = (-1.0, 0.0)             # stock table, turned: 1.2 m along y, 1.0 m deep, 0.48 m tall
 TABLE_TOP = 0.48                       # -> front edge at x = -0.5, 0.5 m behind the start spot
 TABLE_EDGE_X = TABLE_CENTER[0] + 0.5
-BAG_W, BAG_D, BAG_H = 0.16, 0.10, 0.22  # width (along the table edge), depth, height
-HANDLE_H, HANDLE_R = 0.08, 0.005       # loops rise this far above the bag; rope radius
+BAG_W, BAG_D, BAG_H = 0.15, 0.15, 0.18  # width (along the table edge), depth, height: lunch bags cut to 7"
+BAG_TOP_D = 0.03                       # the top is pinched flat: front and back walls 3 cm apart at the rim,
+BAG_NECK_H = 0.05                      # upright for the top 5 cm (the gripper closes over both walls there);
+                                       # straight below half height, tapering in between
+WALL = 0.006                           # paper wall, thicker than real paper so the contacts are stable
 # Each item's bags have their own colour (bag_detect checks it) and their own lane: a row running
 # from the table's front edge to the back, one bag behind the other. Seen from in front of the
 # table: pens on the left, t-shirts in the middle, plushies on the right.
 BAG_COLOURS = {"pen": (205, 30, 35), "shirt": (30, 70, 200), "plushie": (35, 160, 60)}   # red, blue, green
 LANES = {"pen": -0.25, "shirt": 0.0, "plushie": 0.25}  # lane centre (y); the robot faces -x at the table
-FIRST_SLOT_M, SLOT_PITCH_M = 0.08, 0.13  # table edge -> middle of the front bag; bag to bag in a lane
+FIRST_SLOT_M, SLOT_PITCH_M = 0.10, 0.17  # table edge -> middle of the front bag; bag to bag in a lane
 BAGS_PER_LANE = 2
-# A marker (ArUco, DICT_6X6_250) on a post at the back of each lane, above the bags' loops, facing the
+# A marker (ArUco, DICT_6X6_250) on a post at the back of each lane, above the bags, facing the
 # open side: the robot finds the table and the lanes by these.
 MARKER_IDS = {"pen": 20, "shirt": 21, "plushie": 22}
 MARKER_SIZE_M = 0.10                   # the black square
@@ -242,16 +245,29 @@ def slab(spec, name: str, x: float, w: float, h: float):
 
 
 def add_bags(spec, card_dir: str) -> None:
-    """Paper goodie bags in their lanes, coloured by item: a free body with two white rope loops on
-    top (front and back), the item's name on the front (+x, the open side). Plus the lane markers."""
-    spec.add_material(name="rope", rgba=[0.97, 0.97, 0.97, 1])
-    d, w, h = BAG_D / 2, BAG_W / 2, BAG_H / 2
+    """Paper goodie bags in their lanes, coloured by item, no handles: straight up to half height,
+    then the front and back walls taper in to a flat, upright top (BAG_TOP_D apart, BAG_NECK_H tall)
+    that the gripper pinches closed over the bag's middle. Plus the lane markers."""
+    d, w, h, t, g = BAG_D / 2, BAG_W / 2, BAG_H / 2, WALL, BAG_TOP_D / 2
+    # the walls' profile, bottom to top: (height in the bag's frame, half the front-to-back depth there)
+    profile = [(-h, d), (0.0, d), (h - BAG_NECK_H, g), (h, g)]
+    segments = list(zip(profile, profile[1:]))
+
+    def prism(name, pts):                     # a convex slab from its corner points (x, y, z) in the bag's frame
+        spec.add_mesh(name=name, uservert=[c for p in pts for c in p])
+
+    walls = []
+    for i, ((za, xa), (zb, xb)) in enumerate(segments):
+        for sx, wall in ((1, "front"), (-1, "back")):
+            prism(f"mesh_bagwall_{wall}{i}", [(sx * x, y, z) for x, z in ((xa, za), (xa - t, za), (xb, zb), (xb - t, zb))
+                                               for y in (-w, w)])
+            walls.append(f"{wall}{i}")
+        for sy, wall in ((1, "left"), (-1, "right")):
+            prism(f"mesh_bagwall_{wall}{i}", [(x, sy * y, z) for x, z in ((-xa, za), (xa, za), (-xb, zb), (xb, zb))
+                                               for y in (w - t, w)])
+            walls.append(f"{wall}{i}")
     for item, rgb in BAG_COLOURS.items():
         spec.add_material(name=f"paper_{item}", rgba=[c / 255 for c in rgb] + [1])
-        png = bag_front(os.path.join(card_dir, f"bag_{item}.png"), item)
-        spec.add_texture(name=f"tex_bag_{item}", type=mujoco.mjtTexture.mjTEXTURE_2D, file=png)
-        mat = spec.add_material(name=f"mat_bag_{item}")
-        mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = f"tex_bag_{item}"
     jitter = float(os.environ.get("SWAG_BAG_JITTER", "0"))     # test: bags put down sloppily (+-m, +-yaw)
     rng = np.random.default_rng(int(os.environ.get("SWAG_BAG_SEED", "1")))
     for k, (item, y, x0) in enumerate(BAGS):
@@ -260,17 +276,13 @@ def add_bags(spec, card_dir: str) -> None:
             x0, y = x0 + rng.uniform(-0.015, 0.015), y + rng.uniform(-jitter, jitter)   # along the lane: against a tape mark
         body = spec.worldbody.add_body(name=f"bag_{name}", pos=[x0, y, TABLE_TOP + h + 0.002])
         body.add_freejoint()
-        body.add_geom(name=f"bag_{name}_body", type=mujoco.mjtGeom.mjGEOM_BOX, size=[d, w, h],
-                      material=f"paper_{item}", mass=0.15, friction=[1.0, 0.01, 0.001])
-        slab(spec, f"mesh_bag_{name}", d + 0.0015, w, h)          # the printed front, just in front of the +x face
-        body.add_geom(name=f"bag_{name}_front", type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"mesh_bag_{name}",
-                      material=f"mat_bag_{item}", contype=0, conaffinity=0, mass=0.0001, group=1)
-        for side in (-1, 1):                                    # front and back loop
-            lx, top, leg_y = side * (d - 0.012), h + HANDLE_H, 0.05
-            for fromto in ([lx, -leg_y, h - 0.02, lx, -leg_y, top], [lx, leg_y, h - 0.02, lx, leg_y, top],
-                           [lx, -leg_y, top, lx, leg_y, top]):
-                body.add_geom(type=mujoco.mjtGeom.mjGEOM_CAPSULE, fromto=fromto, size=[HANDLE_R, 0, 0],
-                              material="rope", mass=0.003, friction=[2.0, 0.05, 0.01], condim=6)
+        # bottom (carries the contents' weight) + four walls
+        body.add_geom(name=f"bag_{name}_body", type=mujoco.mjtGeom.mjGEOM_BOX, size=[d, w, 0.005],
+                      pos=[0, 0, -h + 0.005], material=f"paper_{item}", mass=0.12, friction=[1.0, 0.01, 0.001])
+        for wall in walls:
+            body.add_geom(name=f"bag_{name}_wall_{wall}", type=mujoco.mjtGeom.mjGEOM_MESH,
+                          meshname=f"mesh_bagwall_{wall}", material=f"paper_{item}", mass=0.01,
+                          friction=[1.5, 0.02, 0.002], condim=4)
     spec.add_material(name="post", rgba=[0.35, 0.3, 0.25, 1])
     mx = TABLE_EDGE_X - MARKER_TO_EDGE_M
     for item, y in LANES.items():

@@ -59,6 +59,7 @@ class PickTest(Node):
             "slots": int(p("slots", 3)),
             "grip_depth_m": float(p("grip_depth_m", 0.04)),
             "grasp_offset_m": float(p("grasp_offset_m", 0.0)),
+            "holding_above": float(p("holding_above", -0.12)),
         }, on_table=lambda yaw: facing.publish(Float64(data=float(yaw))))
 
 

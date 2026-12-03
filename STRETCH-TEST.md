@@ -36,21 +36,18 @@ ones before it work.
       **actual size**, not "fit to page") and measure the black squares (should be 100 mm). Then set up
       the table as in **"The goodie-bag table"** below.
 
-## 1. Mac (three terminals, from the repo folder)
+## 1. Mac (from the repo folder)
 
+The robot talks to the cloud directly (Claude via OpenRouter, Deepgram speech-to-text, espeak voice),
+so the Mac only runs the face service:
 ```bash
 ipconfig getifaddr en0          # the Mac's IP on this network -> use as mac_ip below
-```
-```bash
-llama-server -hf LiquidAI/LFM3-1.7B-GGUF:Q4_0 --alias lfm3-1.7b -c 4096 --jinja --host 0.0.0.0 --port 8081
-```
-```bash
 python3 mac-service/face_service.py --verbose
 ```
-```bash
-cd language-server && uv run ../mac-service/speech_service.py      # Kokoro voice, port 8200
-```
-Allow incoming connections if macOS asks. Put the Mac (its speaker) near the robot.
+Only for the offline fallbacks: `llm:=local` needs
+`llama-server -hf LiquidAI/LFM3-1.7B-GGUF:Q4_0 --alias lfm3-1.7b -c 4096 --jinja --host 0.0.0.0 --port 8081`,
+and `stt:=whisper` / `speech:=mac` need `cd language-server && uv run ../mac-service/speech_service.py`.
+Allow incoming connections if macOS asks.
 
 ## 2. Robot: install our code (once)
 
@@ -62,6 +59,16 @@ source install/setup.bash
 cd ~/stretch-speech/ros/stretch_swag && python3 -m pytest test -q     # expect: all passed
 ```
 No Python packages to install: our nodes use only ROS and the standard library.
+
+**API keys** (once per robot account; never put them in the repo, it's public):
+```bash
+mkdir -p ~/.config/stretch_swag && chmod 700 ~/.config/stretch_swag
+echo 'OPENROUTER_KEY_HERE' > ~/.config/stretch_swag/openrouter_key
+echo 'DEEPGRAM_KEY_HERE'   > ~/.config/stretch_swag/deepgram_key
+chmod 600 ~/.config/stretch_swag/*_key
+```
+(`export OPENROUTER_API_KEY=...` / `DEEPGRAM_API_KEY=...` in the launching shell works too.)
+The robot needs internet for these (the phone hotspot works).
 
 From the robot, check it can reach the Mac (replace MAC_IP):
 ```bash

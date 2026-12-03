@@ -21,9 +21,14 @@ class LLMError(RuntimeError):
 
 class LLMClient:
     def __init__(self, base_url: str, model: str, timeout_s: float = 20.0,
-                 temperature: float = 0.3, max_tokens: int = 150):
+                 temperature: float = 0.3, max_tokens: int = 150, api_key: str = "", reasoning: str = ""):
+        """api_key: set for a hosted API (OpenRouter: base_url https://openrouter.ai/api/v1, model e.g.
+        "anthropic/claude-haiku-5.5"); empty = a local llama-server / LM Studio.
+        reasoning: hosted models only, e.g. "none"/"low" (OpenRouter's reasoning.effort); "" = model default."""
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.api_key = api_key.strip()
+        self.reasoning = reasoning.strip()
         self.timeout_s = timeout_s
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -35,26 +40,45 @@ class LLMClient:
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
-            "cache_prompt": True,                                   # llama.cpp: reuse the unchanged prefix
-            "chat_template_kwargs": {"enable_thinking": False},     # llama.cpp: no thinking
-            "reasoning_effort": "none",                             # LM Studio: no thinking
         }
+        if self.api_key:                                            # hosted (OpenRouter)
+            if self.reasoning:
+                body["reasoning"] = {"effort": self.reasoning}
+        else:
+            body.update({
+                "cache_prompt": True,                               # llama.cpp: reuse the unchanged prefix
+                "chat_template_kwargs": {"enable_thinking": False}, # llama.cpp: no thinking
+                "reasoning_effort": "none",                         # LM Studio: no thinking
+            })
         if tools:
             body["tools"] = tools
             if require_tool:
                 body["tool_choice"] = "required"
         req = urllib.request.Request(self.base_url + "/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json",
-                                              "Authorization": "Bearer none"}, method="POST")
+                                     headers=self._headers(), method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
                 return json.loads(r.read())["choices"][0]["message"]
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            raise LLMError(f"LLM request to {self.base_url} failed: HTTP {e.code}: {detail}") from e
         except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError,
                 KeyError, IndexError) as e:
             raise LLMError(f"LLM request to {self.base_url} failed: {e}") from e
 
+    def _headers(self) -> dict:
+        h = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key or 'none'}"}
+        if self.api_key:
+            h.update({"HTTP-Referer": "https://localhost/stretch-swag", "X-Title": "stretch-swag"})
+        return h
+
     def health(self) -> list[str]:
         try:
+            if self.api_key:                       # hosted: the model list is huge; check the key and the model
+                req = urllib.request.Request(self.base_url + "/key", headers=self._headers())
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    data = json.loads(r.read()).get("data", {})
+                return [f"{self.model} (key ok, ${data.get('usage', 0):.2f} used)"]
             with urllib.request.urlopen(self.base_url + "/models", timeout=5) as r:
                 data = json.loads(r.read())
             return [m.get("id") or m.get("name") for m in data.get("data") or data.get("models") or []]

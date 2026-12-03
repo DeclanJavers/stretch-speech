@@ -18,6 +18,7 @@ Models: run `bash models/get_models.sh` once (needs OpenCV >= 4.8 for this YuNet
 
 import base64
 import json
+import math
 import pathlib
 import time
 
@@ -105,7 +106,15 @@ class FaceDetect(Node):
             emb = self.recognizer.feature(crop).ravel()
             emb = emb / (np.linalg.norm(emb) + 1e-9)
             ok, jpg = cv2.imencode(".jpg", cv2.resize(crop, (64, 64)), [cv2.IMWRITE_JPEG_QUALITY, 70])
-            faces.append({**where, "embedding": [round(float(v), 4) for v in emb], "face_px": int(bw),
+            # how far above the image's middle the face is (rad, + = up): the robot tilts the head by
+            # this to look people in the eye (the upright image's vertical is the camera's x if rotated)
+            if self.rotate == "cw":
+                elev = math.atan2(cx - u, fx)
+            elif self.rotate == "ccw":
+                elev = math.atan2(u - cx, fx)
+            else:
+                elev = math.atan2(cy - v, fy)
+            faces.append({**where, "elev": round(elev, 3), "embedding": [round(float(v), 4) for v in emb], "face_px": int(bw),
                           "score": round(float(f[-1]), 2), "thumb": base64.b64encode(jpg).decode() if ok else None})
             boxes.append((int(x), int(y), int(bw), int(bh), where["distance"]))
         self.pub.publish(String(data=json.dumps(faces)))

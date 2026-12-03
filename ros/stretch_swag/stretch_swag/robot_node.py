@@ -46,6 +46,7 @@ from .core.registry import Registry
 from .core.states import InvalidTransition, RobotState, State, Trigger, next_state
 from .core.geometry import arena_reach, free_distance_points, free_distance_scan, rotate, scan_obstacle
 from .arm import Arm
+from .keys import api_key
 from .motion import BaseDriver, wrap, yaw_of
 from .pick import READY, Picker
 from .robot_io.locate import Locator
@@ -91,7 +92,15 @@ class SwagRobot(Node):
     def __init__(self):
         super().__init__("swag_robot")
         p = lambda name, default: self.declare_parameter(name, default).value  # noqa: E731
-        self.llm = LLMClient(p("llm_url", "http://192.168.64.1:8081/v1"), p("llm_model", "lfm3-1.7b"))
+        # hosted LLM (OpenRouter): llm_url https://openrouter.ai/api/v1, llm_model e.g. anthropic/claude-haiku-5.5;
+        # the key: OPENROUTER_API_KEY, or the file ~/.config/stretch_swag/openrouter_key (kept out of git:
+        # the repo is public, and keys pushed to GitHub get revoked)
+        llm_url = p("llm_url", "http://192.168.64.1:8081/v1")
+        key = api_key("openrouter") if "openrouter" in llm_url else ""
+        if "openrouter" in llm_url and not key:
+            self.get_logger().error("no OpenRouter key: put it in ~/.config/stretch_swag/openrouter_key")
+        self.llm = LLMClient(llm_url, p("llm_model", "anthropic/claude-haiku-5.5"), api_key=key,
+                             reasoning=p("llm_reasoning", ""))
         self.faces = FaceClient(p("face_url", "http://192.168.64.1:8100"))
         stock = parse_pairs(p("stock", "pen:5,shirt:5,plushie:5"))
         self.table = parse_floats(p("table", "0.0,0.0"))
@@ -126,6 +135,7 @@ class SwagRobot(Node):
         self.conv = Conversation(self.llm, self.log, self.registry,
                                  lambda: (self.robot, self.turn_note, self.turn_tools), self.speaker,
                                  llm_log_path=run_dir / "llm.jsonl",
+                                 min_pause_s=float(p("reply_pause_s", 0.5)),
                                  mute_while_speaking=bool(p("mute_while_speaking", True)))
         # Real robot: safety_source "scan" (the lidar). Simulation: "obstacles" (sim_people's positions).
         self.safety_source = p("safety_source", "obstacles")
@@ -141,6 +151,10 @@ class SwagRobot(Node):
         self.wander_max_m = float(p("wander_max_m", 2.5))            # ... to this far
         self.look_step = math.radians(float(p("look_step_deg", 35.0)))   # head camera sees about +-21 deg
         self.look_pause_s = float(p("look_pause_s", 1.0))            # stand still and look after each move
+        # head tilts to look at while turning to find people (rad, + = up): low for far/short people,
+        # high for tall people up close. While walking up to / talking with someone it follows their face.
+        self.look_tilts = parse_floats(p("look_tilts", "-0.05,0.3"))
+        self.gaze = bool(p("gaze", True))
         self.close_enough_m = float(p("close_enough_m", 0.8))        # blocked this close to the table = arrived
         self.see_range = float(p("see_range", 6.0))                  # notice new faces up to this far ...
         self.talk_range = float(p("talk_range", 1.6))                # ... walk up until this close, then talk
@@ -175,6 +189,7 @@ class SwagRobot(Node):
             "slots": int(p("slots", 3)),
             "grip_depth_m": float(p("grip_depth_m", 0.04)),
             "grasp_offset_m": float(p("grasp_offset_m", 0.0)),
+            "holding_above": float(p("holding_above", -0.12)),
         }, on_table=lambda yaw: self.table_facing_pub.publish(Float64(data=float(yaw))))
         self.create_timer(1.0, lambda: self.picker.facing is not None and self.table_facing_pub.publish(
             Float64(data=float(self.picker.facing))))
@@ -187,11 +202,14 @@ class SwagRobot(Node):
         self.candidate: tuple[dict, str | None] | None = None   # (face, known pid) found while looking
         self.found: dict | None = None                          # target's face found while searching
         self.last_view_t = 0.0
+        self.last_gaze_t = 0.0
         self.walkup_views: list[dict] = []                        # the candidate's face, seen walking up
         self.last_new_person_t = time.time()
         self._warned: dict[str, float] = {}
 
+        self.heard_turn = -1                                               # last finished turn (mic_node)
         self.create_subscription(String, "/swag/heard", self.on_heard, 50)
+        self.create_subscription(String, "/swag/hearing", self.on_hearing, 50)   # streaming STT: words so far
         self.create_subscription(String, "/swag/faces", self.on_faces, 10)
         self.create_subscription(String, p("obstacles_topic", "/swag/obstacles"), self.on_obstacles, 10)
         self.create_subscription(LaserScan, p("scan_topic", "/scan_filtered"),
@@ -289,10 +307,20 @@ class SwagRobot(Node):
     # ---- inputs ------------------------------------------------------------------
     def on_heard(self, msg: String) -> None:
         try:
-            text = json.loads(msg.data).get("text", "")
-        except json.JSONDecodeError:
+            data = json.loads(msg.data)
+            text = data.get("text", "")
+            self.heard_turn = max(self.heard_turn, int(data.get("turn", -1)))
+        except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
             text = msg.data
         self.conv.heard(text)
+
+    def on_hearing(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+            if int(data.get("turn", -1)) > self.heard_turn:     # not a late partial of a finished turn
+                self.conv.hearing(data.get("text", ""))
+        except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+            pass
 
     def on_faces(self, msg: String) -> None:
         try:
@@ -446,6 +474,49 @@ class SwagRobot(Node):
                         self.last_view_t = time.time()
             except FaceServiceError as e:
                 self.warn_once("faces", f"face service: {e}")
+            self.follow_face(state, dets)
+
+    def follow_face(self, state: State, dets: list[dict]) -> None:
+        """Look people in the eye: tilt (and while talking, pan) the head toward the face we care
+        about, so it sits in the middle of the image (tall people up close are near the top edge
+        otherwise, seen from below, and recognized badly)."""
+        if not self.gaze or not self.motion_enabled or time.time() - self.last_gaze_t < 1.0:
+            return
+        det = None
+        if state in (State.LOOKING, State.DONE) and self.candidate is not None:
+            target = self.candidate[0]
+            near = [d for d in dets if math.hypot(d["x"] - target["x"], d["y"] - target["y"]) < 0.8]
+            det = min(near, key=lambda d: d["distance"]) if near else None
+        elif state == State.TALKING and self.robot.target:
+            close = [d for d in dets if d["distance"] < 3.0 and abs(d.get("bearing", 0)) < 0.9]
+            det = min(close, key=lambda d: d["distance"]) if close else None
+        if det is None or "elev" not in det:
+            return
+        tilt, pan = self.arm.position("head_tilt"), self.arm.position("head_pan")
+        if tilt is None or pan is None:
+            return
+        move = {}
+        if abs(det["elev"]) > 0.06:
+            move["head_tilt"] = min(0.5, max(-0.6, tilt + 0.8 * det["elev"]))
+        if state == State.TALKING and abs(det["bearing"] - pan) > 0.12:   # base stands still while talking
+            move["head_pan"] = min(0.9, max(-0.9, det["bearing"]))
+        if move:
+            self.arm.nudge(**move)
+            self.last_gaze_t = time.time()
+
+    def head_home(self, tilt: float | None = None) -> None:
+        """Head straight ahead (at `tilt`, default the first look tilt), without waiting."""
+        if self.motion_enabled:
+            self.arm.nudge(head_pan=0.0, head_tilt=self.look_tilts[0] if tilt is None else tilt)
+
+    def look_around_here(self) -> None:
+        """Stand still and look low, then high (tall people up close sit above the camera's view)."""
+        for tilt in self.look_tilts:
+            if self.candidate:
+                return
+            self.head_home(tilt)
+            if not self.sleep(max(0.7, self.look_pause_s / len(self.look_tilts)) + 0.4):
+                return
 
     # ---- the state machine ---------------------------------------------------------
     def run(self) -> None:
@@ -544,7 +615,7 @@ class SwagRobot(Node):
                 self.driver.go_to(p[0] + distance * math.cos(heading), p[1] + distance * math.sin(heading))
                 if self.candidate:
                     continue
-            self.sleep(self.look_pause_s)
+            self.look_around_here()
 
     def is_ignored(self, x: float, y: float) -> bool:
         now = time.time()
@@ -715,6 +786,7 @@ class SwagRobot(Node):
                 return
 
     def do_to_table(self) -> None:
+        self.head_home()
         for attempt in range(1, 100):
             self.driver.interrupt.clear()
             r = self.go_to_around(*self.table)
@@ -751,6 +823,7 @@ class SwagRobot(Node):
         self.fire(Trigger.PICKUP_GAVE_UP)
 
     def do_to_person(self) -> None:
+        self.head_home()
         person = self.target()
         x, y = person.position
         for attempt in range(1, 4):
@@ -770,7 +843,10 @@ class SwagRobot(Node):
         call = (f"{person.name}? " if person.name else "Hello? ") + (f"I have your {held}!" if held else "I'm back!")
         self.conv.say(call, aside=True)
         deadline, last_call = time.time() + self.search_timeout_s, time.time()
+        step = 0
         while self.found is None and time.time() < deadline and not self.shutdown.is_set():
+            self.head_home(self.look_tilts[step % len(self.look_tilts)])   # low, then high, as it turns
+            step += 1
             self.driver.turn(math.pi / 6)
             if self.found or not self.sleep(0.5):
                 break

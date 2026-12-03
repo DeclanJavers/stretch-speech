@@ -1,4 +1,4 @@
-"""The swag robot on the real Stretch: faces, the robot's mic (Whisper on the Mac), espeak voice.
+"""The swag robot on the real Stretch: faces, the robot's mic (live Deepgram STT), espeak voice, Claude via OpenRouter.
 
 Start Stretch's own stack first (see STRETCH-TEST.md): the driver in navigation mode,
 the lidar and the head camera. Then:
@@ -28,10 +28,15 @@ from launch_ros.actions import Node
 def generate_launch_description():
     args = {
         "mac_ip": "192.168.64.1",           # the Mac running llama-server, face_service, speech_service
+        "llm": "openrouter",                # openrouter (key in ~/.config/stretch_swag/openrouter_key) | local (Mac's llama-server)
+        "llm_model": "anthropic/claude-haiku-5.5",   # openrouter only; e.g. openai/gpt-6-luna
+        "llm_reasoning": "",                # openrouter only: "" = model default, or none/low/...
+        "holding_above": "-0.12",           # CALIBRATE: gripper angle above which it's holding (pick_test logs it)
         "motion": "false",                  # false: no movement at all, skills just "succeed"
         "wander": "false",                  # false: look for people by spinning in place only
         "speech": "espeak",                 # espeak (robot's speaker) | mac (Kokoro, Mac's speaker) | print (no sound)
-        "mic": "true",                      # true: robot's microphone -> Whisper on the Mac | false: type (chat_console)
+        "mic": "true",                      # true: the robot's microphone | false: type (chat_console)
+        "stt": "deepgram",                  # deepgram (live, from the robot; key in ~/.config/stretch_swag/deepgram_key) | whisper (the Mac)
         "mic_device": "default",            # ALSA device for the robot's mic (arecord -l)
         "mic_min_level": "300.0",           # speech must be at least this loud (watch: ros2 topic echo /swag/mic_level)
         "perception": "faces",              # faces (YuNet + SFace on the robot's CPU) | badges (ArUco fallback)
@@ -39,14 +44,14 @@ def generate_launch_description():
         "pick_mode": "mock",                # mock (pause) | arm (goodie bags in lanes, see pick.py)
         "table_dir_deg": "180.0",           # roughly: heading from the start spot toward the table (180 = behind)
         # the table (see STRETCH-TEST.md, "Calibrating the table"):
-        "handle_top_m": "0.78",             # MEASURE: floor -> top of a bag's rope loops (standing on the table)
-        "marker_to_edge_m": "0.45",         # MEASURE: lane marker's face -> table's front edge
+        "handle_top_m": "0.89",             # MEASURE: floor -> top of a standing bag (28" table + 7" bag; max ~0.90)
+        "marker_to_edge_m": "0.58",         # MEASURE: lane marker's face -> table's front edge
         "marker_mm": "100.0",               # MEASURE: the printed marker's black square
-        "grasp_offset_m": "0.0",            # grasp this far from the bag's middle toward the robot (tune: pick_test)
+        "grasp_offset_m": "0.0",            # grasp this far from the bag's middle toward the robot (tapered top: 0)
         "grip_depth_m": "0.04",             # fingers close this far below the loops' top (tune: pick_test)
         "clearance_m": "0.24",              # base_link -> table edge when it turns beside the table (needs >= 0.18)
-        "first_slot_m": "0.08",             # table edge -> middle of a lane's front bag (MEASURE)
-        "slot_pitch_m": "0.13",             # bag to bag in a lane (MEASURE, middle to middle)
+        "first_slot_m": "0.10",             # table edge -> middle of a lane's front bag (MEASURE; 1" gap + 3")
+        "slot_pitch_m": "0.17",             # bag to bag in a lane (MEASURE, middle to middle; 6" bags + a gap)
         "scan_topic": "/scan_filtered",
         "scan_yaw_offset": "tf",            # lidar mounting: from TF, or an angle to override (STRETCH-TEST.md)
         "linear_speed": "0.15",             # m/s
@@ -81,7 +86,7 @@ def generate_launch_description():
         Node(package="stretch_swag", executable="face_detect", output="screen", condition=faces),
         Node(package="stretch_swag", executable="mic_node", output="screen", condition=IfCondition(c["mic"]),
              parameters=[{"mac_url": ["http://", c["mac_ip"], ":8200"], "device": c["mic_device"],
-                          "min_level": c["mic_min_level"]}]),
+                          "min_level": c["mic_min_level"], "stt": c["stt"]}]),
         Node(package="stretch_swag", executable="aruco_detect", name="lane_markers", output="screen",
              parameters=[{"default_length_mm": c["marker_mm"], "debug_image": False, "max_hz": 10.0}],
              remappings=[("/aruco/marker_array", "/swag/lane_markers")]),
@@ -89,7 +94,11 @@ def generate_launch_description():
         Node(package="stretch_swag", executable="speaker_node", output="screen",
              parameters=[{"backend": c["speech"], "mac_url": ["http://", c["mac_ip"], ":8200"]}]),
         Node(package="stretch_swag", executable="robot", output="screen", emulate_tty=True, parameters=[{
-            "llm_url": ["http://", c["mac_ip"], ":8081/v1"],
+            "llm_url": PythonExpression(["'https://openrouter.ai/api/v1' if '", c["llm"], "' == 'openrouter' else 'http://",
+                                         c["mac_ip"], ":8081/v1'"]),
+            "llm_model": PythonExpression(["'", c["llm_model"], "' if '", c["llm"], "' == 'openrouter' else 'lfm3-1.7b'"]),
+            "llm_reasoning": c["llm_reasoning"],
+            "holding_above": c["holding_above"],
             "face_url": ["http://", c["mac_ip"], ":8100"],
             "motion_enabled": c["motion"],
             "wander": c["wander"],
@@ -103,6 +112,9 @@ def generate_launch_description():
             "pickup_s": c["pickup_s"],
             "approach_range": 2.0,
             "mute_while_speaking": c["mic"],   # real mic: don't hear itself; typed input: never drop lines
+            # Deepgram already waited for the end of the turn, so reply right away; Whisper/typing: a short pause
+            "reply_pause_s": PythonExpression(["0.1 if '", c["mic"], "' == 'true' and '", c["stt"], "' == 'deepgram' else 0.5"]),
+            "tick_s": 0.1,
             "standoff": 1.0,
             "pick_mode": c["pick_mode"],
             "table_dir_deg": c["table_dir_deg"],

@@ -100,7 +100,7 @@ def test_fetch_renders_as_a_tool_call_and_its_result():
     assert "You're talking with Jeff. You're holding the pen" in msgs[0]["content"]
     greet = msgs[1]["tool_calls"][0]["function"]                  # robot speech is a say_to_visitor call
     assert greet["name"] == "say_to_visitor" and "What's your name?" in greet["arguments"]
-    assert msgs[2]["content"] == "Said." and msgs[3]["content"] == "I'm Jeff,... pen please"
+    assert msgs[2]["content"] == "(spoken out loud)" and msgs[3]["content"] == "I'm Jeff,... pen please"
     call = msgs[4]["tool_calls"][0]
     assert call["id"] == msgs[5]["tool_call_id"] == "c1" and call["function"]["name"] == "fetch_item"
     assert '"say": "Wait here, Jeff!"' in call["function"]["arguments"]
@@ -185,6 +185,50 @@ def test_fetch_is_spoken_logged_and_mutes_the_mic():
     assert conv.speaking and not conv.heard("ok")
     clock.t += 2.5
     assert conv.heard("thanks")
+
+
+def test_streaming_stt_holds_replies_while_they_talk():
+    conv, clock, speaker, llm, *_ = _conversation([_msg(None, "say_to_visitor", '{"text": "Sure!"}')])
+    conv.heard("Hi, I'm Jeff.")                                # one finished turn...
+    clock.t += 0.6
+    conv.hearing("and could I")                               # ...and they're already saying more
+    assert conv.tick() is None and not llm.calls
+    clock.t += 0.6
+    conv.hearing("and could I get a")
+    assert conv.tick() is None and not llm.calls
+    clock.t += 1.1                                            # partials stopped (turn end lost): reply
+    assert conv.tick().speech == "Sure!"
+
+
+def test_streaming_stt_never_holds_forever():
+    conv, clock, speaker, llm, *_ = _conversation([_msg(None, "say_to_visitor", '{"text": "Hello!"}')])
+    conv.heard("hello")
+    for _ in range(8):                                        # background chatter that never ends a turn
+        clock.t += 0.5
+        conv.hearing("blah blah")
+        if llm.calls:
+            break
+        conv.tick()
+    assert llm.calls and speaker.said[0] == "Hello!"
+
+
+def test_a_reply_is_dropped_once_if_they_kept_talking():
+    conv, clock, speaker, llm, log, *_ = _conversation(
+        [_msg(None, "say_to_visitor", '{"text": "Which one?"}'),
+         _msg(None, "fetch_item", '{"item": "pen", "say": "A pen! Please wait here."}')])
+    conv.heard("can I get a")
+    clock.t += 0.6
+    real_chat = llm.chat
+
+    def chat_while_they_talk(*a, **k):                         # they finish the sentence during the LLM call
+        conv.heard("pen please")
+        return real_chat(*a, **k)
+    llm.chat = chat_while_they_talk
+    assert conv.tick() is None and not speaker.said           # stale answer to half a sentence: dropped
+    llm.chat = real_chat
+    clock.t += 0.6
+    assert conv.tick().tool == "fetch_item"                   # answered with the whole thing
+    assert "pen please" in str(llm.calls[1][0])
 
 
 def test_code_checks_the_models_tool_calls():

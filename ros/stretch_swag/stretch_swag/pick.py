@@ -90,6 +90,9 @@ class Picker:
                 f"{top_grip - 0.05 + self.grip_depth:.2f} m (a lower table, or shorter bags).")
         self.markers: dict[int, tuple[float, float]] = {}        # marker id -> odom (x, y): the table, as last seen
         self.facing: float | None = None                         # table -> open side (odom yaw)
+        # fingers stopped above this angle (rad) = something between them. Calibrate on the real robot:
+        # pick_test logs "gripper at X" for a miss and for a grab; set it halfway between
+        self.holding_above = float(params.get("holding_above", HOLDING_ABOVE))
         self.next_slot: dict[str, int] = {}                     # item -> its lane's first slot with a bag
         self.taken: dict[str, tuple[float, float]] = {}          # item -> where its bag stood (lane coords)
 
@@ -246,7 +249,7 @@ class Picker:
             return r
         self.where("turned")
         point = (m[0] + a * u[0], m[1] + a * u[1])
-        for check in (1, 2):
+        for check in (1, 2, 3):                                   # drive, look again, until within 1.5 cm
             expect = self.in_base(*m)
             seen = self.marker_in_base(self.marker_ids[item], toward=expect)
             along = self.in_base(*point)[0]
@@ -258,8 +261,10 @@ class Picker:
             else:
                 self.log("can't see the lane marker from the side: going by odometry")
             move = along - GRASP_X
+            if abs(move) < 0.015:                                 # close enough: done
+                break
             self.drive_exactly(move)
-            if abs(move) < 0.05 or seen is None:                  # short move: nothing to re-check
+            if seen is None:                                      # no camera fix to re-check against
                 break
         self.where("in line with the lane")
         return {"success": True, "reason": ""}
@@ -354,7 +359,7 @@ class Picker:
                 return self.fail(r["reason"])
         time.sleep(0.3)
         grip = self.arm.position("gripper")
-        holding = grip is None or grip > HOLDING_ABOVE
+        holding = grip is None or grip > self.holding_above
         self.log(f"gripper at {grip if grip is not None else float('nan'):.3f} -> {'holding' if holding else 'empty'}")
         return {"success": True, "reason": "", "holding": holding}
 

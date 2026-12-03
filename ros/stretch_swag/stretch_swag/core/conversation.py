@@ -1,6 +1,8 @@
 """The conversation engine: one conversation at a time.
 
     heard(words)   streaming STT (or a cheat) delivers a few words at a time
+    hearing(words) streaming STT with turn detection (Deepgram Flux): the visitor is mid-sentence;
+                   heard() comes when their turn ends. Replies wait for that (at most max_hold_s).
     tick()         every ~0.5 s: once the visitor pauses, ask the LLM. It replies with
                    speech and/or a tool call; wait_for_visitor means "they're not done".
                    After a long pause the wait tool is withdrawn, so it must reply.
@@ -56,6 +58,10 @@ class Conversation:
         self.min_pause_s = min_pause_s          # don't ask the LLM until the visitor pauses this long
         self.force_reply_s = force_reply_s      # after this long a pause, the LLM must reply (no wait tool)
         self.mute_while_speaking = mute_while_speaking   # real mic: yes (don't hear yourself); typed input: no
+        self.hold_s = 1.0                       # a partial transcript holds replies this long...
+        self.max_hold_s = 4.0                   # ...but never longer than this after their last full turn
+        self.hearing_until = 0.0
+        self.dropped_last = False
         self.pid: str | None = None
         self.muted_until = 0.0
         self.last_spoke_end = 0.0               # when the robot's last line finishes playing (estimate)
@@ -84,7 +90,18 @@ class Conversation:
         if self.pid is None or not text.strip() or (self.mute_while_speaking and t < self.muted_until):
             return False
         self.log.append("heard", self.pid, t=t, text=text.strip())
+        self.hearing_until = 0.0
         return True
+
+    def hearing(self, text: str, t: float | None = None) -> None:
+        """The visitor's words so far, mid-sentence (streaming STT). Not logged: heard() gets the whole turn."""
+        t = self.clock() if t is None else t
+        if self.pid is None or not text.strip() or (self.mute_while_speaking and t < self.muted_until):
+            return
+        self.hearing_until = t + self.hold_s
+
+    def visitor_talking(self) -> bool:
+        return self.clock() < self.hearing_until
 
     def _heard_since_robot(self):
         # With the mic muted, nothing arrives while the robot speaks anyway; with typed input
@@ -94,7 +111,7 @@ class Conversation:
 
     def unanswered_for(self) -> float:
         """Seconds since the robot finished speaking with no reply at all (0 if they replied)."""
-        if self.pid is None or self.speaking or self._heard_since_robot():
+        if self.pid is None or self.speaking or self._heard_since_robot() or self.visitor_talking():
             return 0.0
         return self.clock() - self.last_spoke_end
 
@@ -108,6 +125,8 @@ class Conversation:
         pause = self.clock() - heard[-1].t
         if pause < self.min_pause_s:
             return None
+        if self.visitor_talking() and pause < self.max_hold_s:
+            return None                      # they've started another sentence: let them finish
         forced = pause >= self.force_reply_s
         sig = (len(heard), forced)
         if sig == self.last_sig:
@@ -144,6 +163,7 @@ class Conversation:
         events = self.log.snapshot()
         messages = render_chat(events, self.registry, robot, pid, now, note, names)
         tools = tool_specs(names, robot.items_in_stock())
+        n_heard = len(self._heard_since_robot())
         t0 = time.perf_counter()
         try:
             msg = self.llm.chat(messages, tools or None, require_tool=bool(tools))
@@ -152,6 +172,13 @@ class Conversation:
             self.log.append("note", pid, text=f"LLM error: {e}")
             return None
         self.failures = 0
+        if allow_wait and not self.dropped_last and pid == self.pid \
+                and (len(self._heard_since_robot()) > n_heard or self.visitor_talking()):
+            # They kept talking while the model thought: drop this reply and answer all of it (once in a
+            # row, so background chatter can't keep the robot silent).
+            self.dropped_last, self.last_sig = True, None
+            return None
+        self.dropped_last = False
         reply = parse_message(msg, [t["function"]["name"] for t in tools])
         self._validate(reply, robot, events)
         self._learn_name(events)

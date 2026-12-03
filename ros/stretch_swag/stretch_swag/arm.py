@@ -75,6 +75,17 @@ class Arm:
             return {"success": False, "reason": f"arm move failed: {targets}"}
         return {"success": True, "reason": ""}
 
+    def nudge(self, duration_s: float = 0.6, **targets: float) -> None:
+        """Send a quick goal (e.g. the head) and return at once, without waiting for it."""
+        if self.dry_run or not self.client.server_is_ready():
+            return
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = [JOINTS[k] for k in targets]
+        goal.trajectory.points = [JointTrajectoryPoint(positions=[float(v) for v in targets.values()],
+                                                       time_from_start=Duration(sec=int(duration_s),
+                                                                                nanosec=int(duration_s % 1 * 1e9)))]
+        self.client.send_goal_async(goal)
+
     def _wait_joints(self, targets: dict, timeout_s: float) -> bool:
         start = time.time()
         end, last, still_since = start + timeout_s, None, None
