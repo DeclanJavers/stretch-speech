@@ -38,10 +38,8 @@ GRASP_X = -0.021            # along the base's forward axis
 GRASP_Y0 = -0.121           # sideways (right = negative) with the arm fully in; minus the extension
 GRASP_DZ = -0.136           # height = lift + this
 ARM_MIN, ARM_MAX, LIFT_MAX = 0.02, 0.50, 1.08
-# How far the gripper opens to go around the loops: ~13 cm between the fingers in MuJoCo (0.5 would
-# be 17 cm, and a finger catches the next bag's loop in the lane). The real gripper opens ~9-12 cm at
-# most; the driver clamps the command to that.
-GRASP_OPEN = 0.37
+# Open all the way before every grasp (~0.56 is the real gripper's limit; 0.5 stays safely inside it).
+GRASP_OPEN = 0.5
 # Close all the way (the driver clamps to the gripper's limit: ~-0.37 rad real, ~-0.21 MuJoCo). With
 # nothing between them the fingers get there; on a bag's paper / rope they stop around 0 or above.
 GRASP_CLOSE = -0.4
@@ -338,9 +336,9 @@ class Picker:
         return {"success": True, "reason": ""}
 
     def grasp(self, reach: float) -> dict:
-        """Above the bag's top, arm out, down to grip_depth below the top, close, straight up, arm in."""
+        """Above the bag's top, open wide, arm out, down to grip_depth below the top, close, straight up, arm in."""
         top = self.loops_z
-        for step in ({"lift": self.lift_at(top + 0.10)}, {"arm": reach},
+        for step in ({"lift": self.lift_at(top + 0.10)}, {"gripper": GRASP_OPEN}, {"arm": reach},
                      {"lift": self.lift_at(top - self.grip_depth)}, {"gripper": GRASP_CLOSE},
                      {"lift": LIFT_MAX}, {"arm": 0.0}):
             self.log(f"  {step}")
