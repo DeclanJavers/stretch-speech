@@ -513,13 +513,16 @@ class SwagRobot(Node):
 
     def sweep(self, angle: float, on_tick=None) -> dict:
         """Spin `angle` smoothly while the head nods between the look tilts: no stop-and-look."""
-        low, high = min(self.look_tilts), max(self.look_tilts)
-        next_nod = [0.0]
+        tilts, swing = (max(self.look_tilts), min(self.look_tilts)), self.nod_period / 2
+        state = {"next": 0.0, "i": 0}
 
         def tick():
-            if time.time() >= next_nod[0]:
-                self.arm.nod(low, high, self.nod_period, 3.0)
-                next_nod[0] = time.time() + 2.0                  # overlap: the next wave starts seamlessly
+            # Stretch's driver runs single-point head goals in navigation mode (multi-point ones are
+            # refused), so alternate up / down targets, each a half-period long: a smooth, continuous nod.
+            if time.time() >= state["next"]:
+                self.arm.nudge(duration_s=swing, head_pan=0.0, head_tilt=tilts[state["i"] % 2])
+                state["i"] += 1
+                state["next"] = time.time() + swing
             if on_tick:
                 on_tick()
         r = self.driver.spin(angle, self.search_speed, tick)
