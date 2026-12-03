@@ -55,11 +55,15 @@ class FaceDetect(Node):
         self.rotate = p("rotate", "cw")
         self.max_hz = float(p("max_hz", 5.0))
         self.face_width_m = float(p("face_width_m", 0.14))
-        self.min_score = float(p("min_score", 0.75))
+        self.min_score = float(p("min_score", 0.6))             # YuNet confidence to count as a face
+        self.brighten_below = float(p("brighten_below", 110.0))  # mean brightness (0-255): dark frames get CLAHE
+        self.log_every_s = float(p("log_every_s", 1.0))         # print what the detector sees (0 = off)
+        self.last_log = 0.0
+        self.clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
         self.min_face_px = int(p("min_face_px", 16))
         self.max_distance = float(p("max_distance", 7.0))
         self.detector = cv2.FaceDetectorYN.create(str(models / "face_detection_yunet_2023mar.onnx"), "",
-                                                  (320, 320), self.min_score, 0.3, 50)
+                                                  (320, 320), 0.3, 0.3, 50)   # low: near-misses get logged
         self.recognizer = cv2.FaceRecognizerSF.create(str(models / "face_recognition_sface_2021dec.onnx"), "")
         self.locator = Locator(self)
         self.K = None
@@ -85,23 +89,38 @@ class FaceDetect(Node):
             return
         h, w = raw.shape[:2]
         img = cv2.rotate(raw, ROTATIONS[self.rotate]) if self.rotate in ROTATIONS else raw
+        brightness = float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean())
+        brightened = brightness < self.brighten_below
+        if brightened:        # dim room: lift local contrast (faces in shadow, darker skin) on brightness only
+            lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+            lab[:, :, 0] = self.clahe.apply(lab[:, :, 0])
+            img = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
         self.detector.setInputSize((img.shape[1], img.shape[0]))
         _, found = self.detector.detect(img)
+        seen, missed = [], []
         fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
         faces, boxes = [], []
         for f in [] if found is None else found:
             x, y, bw, bh = f[:4]
+            score = float(f[-1])
+            if score < self.min_score:
+                missed.append(f"{score:.2f}")
+                continue
             if bw < self.min_face_px:
+                missed.append(f"{score:.2f} tiny {int(bw)}px")
                 continue
             distance = (fx + fy) / 2 * self.face_width_m / bw
             if distance > self.max_distance:
+                missed.append(f"{score:.2f} far {distance:.1f}m")
                 continue
             u, v = unrotate(x + bw / 2, y + bh / 2, self.rotate, w, h)
             ray = np.array([(u - cx) / fx, (v - cy) / fy, 1.0])
             point = ray / np.linalg.norm(ray) * distance             # camera optical frame
             where = self.locator.describe(msg.header.frame_id, point, msg.header.stamp)
             if where is None:
+                missed.append(f"{score:.2f} no TF")
                 continue
+            seen.append(f"{score:.2f} at {distance:.1f}m")
             crop = self.recognizer.alignCrop(img, f)
             emb = self.recognizer.feature(crop).ravel()
             emb = emb / (np.linalg.norm(emb) + 1e-9)
@@ -119,6 +138,10 @@ class FaceDetect(Node):
             boxes.append((int(x), int(y), int(bw), int(bh), where["distance"]))
         self.pub.publish(String(data=json.dumps(faces)))
         self.last_pub = now
+        if self.log_every_s > 0 and now - self.last_log >= self.log_every_s:
+            self.last_log = now
+            self.get_logger().info(f"brightness {brightness:.0f}{' (brightened)' if brightened else ''}: "
+                                   f"faces [{', '.join(seen)}]" + (f"  rejected [{', '.join(missed)}]" if missed else ""))
         if self.debug_pub.get_subscription_count():
             for x, y, bw, bh, d in boxes:
                 cv2.rectangle(img, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
