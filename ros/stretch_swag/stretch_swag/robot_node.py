@@ -151,6 +151,8 @@ class SwagRobot(Node):
         self.wander_max_m = float(p("wander_max_m", 2.5))            # ... to this far
         self.look_step = math.radians(float(p("look_step_deg", 35.0)))   # head camera sees about +-21 deg
         self.look_pause_s = float(p("look_pause_s", 1.0))            # stand still and look after each move
+        self.search_speed = float(p("search_speed", 0.35))         # rad/s: continuous spin while looking (~20 deg/s)
+        self.nod_period = float(p("nod_period_s", 2.0))            # head waves level -> up -> level this often
         # head tilts to look at while turning to find people (rad, + = up): low for far/short people,
         # high for tall people up close. While walking up to / talking with someone it follows their face.
         self.look_tilts = parse_floats(p("look_tilts", "-0.05,0.3"))
@@ -509,6 +511,21 @@ class SwagRobot(Node):
         if self.motion_enabled:
             self.arm.nudge(head_pan=0.0, head_tilt=self.look_tilts[0] if tilt is None else tilt)
 
+    def sweep(self, angle: float, on_tick=None) -> dict:
+        """Spin `angle` smoothly while the head nods between the look tilts: no stop-and-look."""
+        low, high = min(self.look_tilts), max(self.look_tilts)
+        next_nod = [0.0]
+
+        def tick():
+            if time.time() >= next_nod[0]:
+                self.arm.nod(low, high, self.nod_period, 3.0)
+                next_nod[0] = time.time() + 2.0                  # overlap: the next wave starts seamlessly
+            if on_tick:
+                on_tick()
+        r = self.driver.spin(angle, self.search_speed, tick)
+        self.head_home()
+        return r
+
     def look_around_here(self) -> None:
         """Stand still and look low, then high (tall people up close sit above the camera's view)."""
         for tilt in self.look_tilts:
@@ -598,6 +615,10 @@ class SwagRobot(Node):
                 self.fire(Trigger.NO_NEW_PEOPLE)
                 return
             pose = self.driver.pose()
+            if not (self.wander and pose and turned >= 2 * math.pi - 0.01):
+                self.sweep(2 * math.pi)                              # one smooth full turn, nodding
+                turned += 2 * math.pi
+                continue
             if self.wander and pose and turned >= 2 * math.pi - 0.01:
                 heading, distance = self.pick_wander_target(pose)
                 turned = 0.0
@@ -843,16 +864,19 @@ class SwagRobot(Node):
         call = (f"{person.name}? " if person.name else "Hello? ") + (f"I have your {held}!" if held else "I'm back!")
         self.conv.say(call, aside=True)
         deadline, last_call = time.time() + self.search_timeout_s, time.time()
-        step = 0
-        while self.found is None and time.time() < deadline and not self.shutdown.is_set():
-            self.head_home(self.look_tilts[step % len(self.look_tilts)])   # low, then high, as it turns
-            step += 1
-            self.driver.turn(math.pi / 6)
-            if self.found or not self.sleep(0.5):
-                break
-            if time.time() - last_call > self.recall_s:
+        last_call = [last_call]
+
+        def recall():
+            if time.time() - last_call[0] > self.recall_s:
                 self.conv.say(call, aside=True)
-                last_call = time.time()
+                last_call[0] = time.time()
+        while self.found is None and time.time() < deadline and not self.shutdown.is_set():
+            r = self.sweep(2 * math.pi, recall)                      # smooth turn, nodding, calling their name
+            if self.found:
+                break
+            self.driver.interrupt.clear()
+            if r["reason"] in ("cancelled", "no odometry", "motion disabled") and not self.sleep(1.0):
+                break
         self.conv.stop()
         holding = self.robot.held_item is not None
         if self.found:

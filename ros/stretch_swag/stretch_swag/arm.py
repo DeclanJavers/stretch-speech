@@ -7,6 +7,7 @@ completes the action futures.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -84,6 +85,23 @@ class Arm:
         goal.trajectory.points = [JointTrajectoryPoint(positions=[float(v) for v in targets.values()],
                                                        time_from_start=Duration(sec=int(duration_s),
                                                                                 nanosec=int(duration_s % 1 * 1e9)))]
+        self.client.send_goal_async(goal)
+
+    def nod(self, low: float, high: float, period_s: float, seconds: float, pan: float = 0.0) -> None:
+        """One smooth head trajectory: tilt waves between low and high (a sine) for `seconds`, without
+        waiting. Send the next one before this one ends for a continuous nod."""
+        if self.dry_run or not self.client.server_is_ready():
+            return
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = [JOINTS["head_pan"], JOINTS["head_tilt"]]
+        mid, amp, step = (low + high) / 2, (high - low) / 2, 0.2
+        t0 = time.time()
+        for i in range(1, int(seconds / step) + 1):
+            t = i * step
+            tilt = mid - amp * math.cos(2 * math.pi * (t0 + t) / period_s)   # phase from the clock: seamless
+            goal.trajectory.points.append(JointTrajectoryPoint(
+                positions=[float(pan), float(tilt)],
+                time_from_start=Duration(sec=int(t), nanosec=int(t % 1 * 1e9))))
         self.client.send_goal_async(goal)
 
     def _wait_joints(self, targets: dict, timeout_s: float) -> bool:

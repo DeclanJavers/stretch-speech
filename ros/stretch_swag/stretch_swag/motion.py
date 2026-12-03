@@ -147,6 +147,39 @@ class BaseDriver:
         finally:
             self.stop()
 
+    def spin(self, angle: float, speed: float, on_tick=None, timeout_s: float = 120.0) -> dict:
+        """Turn `angle` (rad, sign = direction) smoothly at `speed` rad/s without stopping, calling
+        on_tick() every cycle (head nodding). Eases in, and eases out when interrupted (a face)."""
+        if (r := self._dry()):
+            return r
+        p = self.pose()
+        if p is None:
+            return {"success": False, "reason": "no odometry"}
+        last, turned, t0, w = p[2], 0.0, time.monotonic(), 0.0
+        target = math.copysign(abs(speed), angle)
+        try:
+            while True:
+                if (r := self._aborted()):
+                    for k in range(5, 0, -1):                 # ease to a stop over ~0.25 s
+                        self._publish(0.0, w * k / 6)
+                        time.sleep(1.0 / RATE_HZ)
+                    return r
+                p = self.pose()
+                if p is not None:
+                    turned += abs(wrap(p[2] - last))
+                    last = p[2]
+                if turned >= abs(angle) - 0.02:
+                    return {"success": True, "reason": ""}
+                if time.monotonic() - t0 > timeout_s:
+                    return {"success": False, "reason": "turn timeout"}
+                w += clamp(target - w, -0.05, 0.05)           # ease in (~0.5 s to full speed)
+                self._publish(0.0, w)
+                if on_tick:
+                    on_tick()
+                time.sleep(1.0 / RATE_HZ)
+        finally:
+            self.stop()
+
     def turn(self, angle: float, timeout_s: float = 60.0) -> dict:
         """Relative turn, tracking accumulated rotation (works past 180 deg)."""
         if (r := self._dry()):
