@@ -248,19 +248,23 @@ class Picker:
         if not r["success"]:
             return r
         self.where("turned")
-        point = (m[0] + a * u[0], m[1] + a * u[1])
-        for check in (1, 2, 3):                                   # drive, look again, until within 1.5 cm
+        mid = self.marker_ids[item]
+        for check in (1, 2, 3):                                   # drive, look again, until within 2.5 cm
             expect = self.in_base(*m)
-            seen = self.marker_in_base(self.marker_ids[item], toward=expect)
-            along = self.in_base(*point)[0]
+            seen = self.marker_in_base(mid, toward=expect)
             if seen is not None:
-                dx = seen[0] - expect[0]
-                self.log(f"marker {dx * 100:+.1f} cm along, {(seen[1] - expect[1]) * 100:+.1f} cm across "
-                         f"from where odometry has it")
-                along += dx                                       # along: trust the camera
+                self.log(f"marker {(seen[0] - expect[0]) * 100:+.1f} cm along, {(seen[1] - expect[1]) * 100:+.1f} cm "
+                         f"across from where odometry has it")
+                # trust the camera from here on: store where it sees the marker, so the reach (and
+                # anything after) works from this position too, not the one seen from in front
+                pose = self.driver.wait_for_pose(3.0)
+                wx, wy = rot(seen[0], seen[1], pose[2])
+                self.markers[mid] = (pose[0] + wx, pose[1] + wy)
+                m, n, u = self.lane(item)
             else:
                 self.log("can't see the lane marker from the side: going by odometry")
-            move = along - GRASP_X
+            point = (m[0] + a * u[0], m[1] + a * u[1])
+            move = self.in_base(*point)[0] - GRASP_X
             # the marker seen from the side varies by a few cm image to image: chasing less than that
             # only drives back and forth
             if abs(move) < 0.025:
@@ -294,7 +298,8 @@ class Picker:
         m, n, u = self.lane(item)
         point = (m[0] + d * n[0] + a * u[0], m[1] + d * n[1] + a * u[1])
         x, y = self.in_base(*point)
-        if abs(x - GRASP_X) > 0.01:
+        if abs(x - GRASP_X) > 0.025:
+            self.log(f"  reach: driving {(x - GRASP_X) * 100:+.1f} cm along the table first")
             self.drive_exactly(x - GRASP_X)
             x, y = self.in_base(*point)
         reach = GRASP_Y0 - y - self.grasp_offset
