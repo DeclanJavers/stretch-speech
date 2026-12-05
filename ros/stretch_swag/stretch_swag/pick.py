@@ -38,12 +38,13 @@ GRASP_X = -0.021            # along the base's forward axis
 GRASP_Y0 = -0.121           # sideways (right = negative) with the arm fully in; minus the extension
 GRASP_DZ = -0.136           # height = lift + this
 ARM_MIN, ARM_MAX, LIFT_MAX = 0.02, 0.50, 1.08
-# Open all the way before every grasp (~0.56 is the real gripper's limit; 0.5 stays safely inside it).
-GRASP_OPEN = 0.5
+# Open all the way before every grasp: ask for more than any gripper can do and the driver clamps it
+# to this robot's real limit (0.5 only opened the real Stretch 3 about 5 cm).
+GRASP_OPEN = 1.5
 # Close all the way (the driver clamps to the gripper's limit: ~-0.37 rad real, ~-0.21 MuJoCo). With
 # nothing between them the fingers get there; on a bag's paper / rope they stop around 0 or above.
 GRASP_CLOSE = -0.4
-GRIPPER_IS_OPEN = 0.3       # reading above this = open (wide open is ~0.5)
+GRIPPER_IS_OPEN = 0.3       # reading above this = open
 HOLDING_ABOVE = -0.12        # finger angle (rad): stopped above this = something between the fingers
 READY = {"lift": 0.95, "arm": 0.0, "yaw": 0.0, "pitch": -1.57, "roll": 1.57, "gripper": GRASP_OPEN}
 LOOK_AHEAD = {"head_pan": 0.0, "head_tilt": -0.1}          # head straight ahead at face height
@@ -193,7 +194,7 @@ class Picker:
         for tilt in tilts:
             self.arm.move(head_pan=pan, head_tilt=tilt)
             got = self.sample(lambda since: (self.markers_seen(since) or {}).get(marker_id, {}).get("base"),
-                              samples=4, wait_s=2.5)
+                              samples=7, wait_s=3.0)
             if len(got) >= 2:
                 return median(g[0] for g in got), median(g[1] for g in got)
         return None
@@ -260,8 +261,12 @@ class Picker:
             else:
                 self.log("can't see the lane marker from the side: going by odometry")
             move = along - GRASP_X
-            if abs(move) < 0.015:                                 # close enough: done
+            # the marker seen from the side varies by a few cm image to image: chasing less than that
+            # only drives back and forth
+            if abs(move) < 0.025:
+                self.log(f"  {move * 100:+.1f} cm off: close enough")
                 break
+            self.log(f"  driving {move * 100:+.1f} cm along the table (check {check})")
             self.drive_exactly(move)
             if seen is None:                                      # no camera fix to re-check against
                 break
