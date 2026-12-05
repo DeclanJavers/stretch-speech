@@ -33,12 +33,14 @@ class Arm:
         self.stop = stop or threading.Event()             # set on shutdown: stop waiting
         self.client = ActionClient(node, FollowJointTrajectory, action)
         self.positions: dict[str, float] = {}
+        self.updates = 0                                  # joint_states messages so far
         self.lock = threading.Lock()
         node.create_subscription(JointState, joint_states, self._on_joints, 10)
 
     def _on_joints(self, msg: JointState) -> None:
         with self.lock:
             self.positions.update(zip(msg.name, msg.position))
+            self.updates += 1
 
     def position(self, short: str) -> float | None:
         with self.lock:
@@ -64,6 +66,8 @@ class Arm:
             time.sleep(0.5)
         else:
             return {"success": False, "reason": f"arm goal rejected: {targets}"}
+        with self.lock:
+            seen = self.updates
         result = send.result().get_result_async()
         if not self._wait(result, timeout_s):
             send.result().cancel_goal_async()
@@ -71,6 +75,14 @@ class Arm:
         # Don't trust "done": the MuJoCo driver can report success before the joints have moved
         # (and aborts some goals that did move). Wait until the joints are there; the gripper until
         # it stops moving (closed on a bag's loops it never reaches its target).
+        # fresh readings only (from after the goal went out): a stale "already there" let the next
+        # command go out 0.04 s later and cut the gripper's move short
+        end = time.time() + 1.0
+        while time.time() < end and not self.stop.is_set():
+            with self.lock:
+                if self.updates >= seen + 2:
+                    break
+            time.sleep(0.02)
         arrived = self._wait_joints(targets, 6.0)
         if not arrived and result.result().status != GoalStatus.STATUS_SUCCEEDED:
             return {"success": False, "reason": f"arm move failed: {targets}"}

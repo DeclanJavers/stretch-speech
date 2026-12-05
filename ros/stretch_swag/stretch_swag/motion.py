@@ -300,7 +300,10 @@ class BaseDriver:
                 p = self.pose()
                 if p and math.hypot(p[0] - start[0], p[1] - start[1]) >= abs(distance_m):
                     return {"success": True, "reason": ""}
-                self._publish(speed, 0.0)
+                # hold the starting heading: a wheel slipping on the floor otherwise curves the
+                # "straight" line by a few degrees (seen at the table: 7 deg over 30 cm)
+                w = clamp(2.0 * wrap(start[2] - p[2]), -0.3, 0.3) if p else 0.0
+                self._publish(speed, w)
                 time.sleep(1.0 / RATE_HZ)
         finally:
             self.stop()

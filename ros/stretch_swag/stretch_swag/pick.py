@@ -43,6 +43,7 @@ GRASP_OPEN = 0.5
 # Close all the way (the driver clamps to the gripper's limit: ~-0.37 rad real, ~-0.21 MuJoCo). With
 # nothing between them the fingers get there; on a bag's paper / rope they stop around 0 or above.
 GRASP_CLOSE = -0.4
+GRIPPER_IS_OPEN = 0.3       # reading above this = open (wide open is ~0.5)
 HOLDING_ABOVE = -0.12        # finger angle (rad): stopped above this = something between the fingers
 READY = {"lift": 0.95, "arm": 0.0, "yaw": 0.0, "pitch": -1.57, "roll": 1.57, "gripper": GRASP_OPEN}
 LOOK_AHEAD = {"head_pan": 0.0, "head_tilt": -0.1}          # head straight ahead at face height
@@ -264,6 +265,7 @@ class Picker:
             self.drive_exactly(move)
             if seen is None:                                      # no camera fix to re-check against
                 break
+        self.driver.turn_to(self.facing + 1.5 * math.pi, tolerance=0.02)     # square again after driving along
         self.where("in line with the lane")
         return {"success": True, "reason": ""}
 
@@ -342,12 +344,39 @@ class Picker:
                      {"lift": self.lift_at(top - self.grip_depth)}, {"gripper": GRASP_CLOSE},
                      {"lift": LIFT_MAX}, {"arm": 0.0}):
             self.log(f"  {step}")
-            r = self.arm.move(**step)
+            if "gripper" in step:
+                r = self.open_gripper() if step["gripper"] == GRASP_OPEN else self.close_gripper()
+            else:
+                r = self.arm.move(**step)
             if not r["success"]:
                 return self.fail(r["reason"])
-        grip = self.arm.position("gripper")
-        self.log(f"gripper at {grip if grip is not None else float('nan'):.3f} (for information only)")
         return {"success": True, "reason": ""}
+
+    def gripper_now(self) -> float:
+        g = self.arm.position("gripper")
+        return float("nan") if g is None else g
+
+    def open_gripper(self) -> dict:
+        """Open, and make sure it really is open before the hand goes anywhere near a bag."""
+        for attempt in (1, 2, 3):
+            before = self.gripper_now()
+            self.arm.move(gripper=GRASP_OPEN)
+            now = self.gripper_now()
+            self.log(f"    gripper {before:.2f} -> {now:.2f} (open, try {attempt})")
+            if now > GRIPPER_IS_OPEN:
+                return {"success": True, "reason": ""}
+            time.sleep(0.5)
+        return {"success": False, "reason": f"the gripper won't open (reads {self.gripper_now():.2f})"}
+
+    def close_gripper(self) -> dict:
+        """Close until the fingers stop (on the bag, or fully shut), then report where they stopped."""
+        before = self.gripper_now()
+        r = self.arm.move(gripper=GRASP_CLOSE)
+        now = self.gripper_now()
+        self.log(f"    gripper {before:.2f} -> {now:.2f} (closed; fully shut is about -0.38)")
+        if now > GRIPPER_IS_OPEN:
+            return {"success": False, "reason": f"the gripper didn't close (reads {now:.2f})"}
+        return {"success": True, "reason": r["reason"]}
 
     def drive_exactly(self, distance: float) -> None:
         """Straight forward/back by `distance` on odometry, correcting any overshoot once."""
