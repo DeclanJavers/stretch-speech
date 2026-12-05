@@ -52,6 +52,9 @@ class Person:
         self.gave_name = self.asked = False
         self.walk_to = None
         self.moved = False
+        self.home = (self.x, self.y)     # fidgeting stays near here
+        self.fidget_to = None
+        self.next_fidget = 0.0
 
 
 class SimPeople(Node):
@@ -63,6 +66,10 @@ class SimPeople(Node):
         self.auto_reply = self.declare_parameter("auto_reply", True).value
         self.rng = random.Random(self.declare_parameter("seed", 1).value)
         self.word_s = self.declare_parameter("word_s", 0.25).value        # time per spoken word
+        # people shift around like a real crowd (tests the robot's face tracking): a few steps around
+        # their spot every few seconds, smaller while talking to the robot. 0 = stand still.
+        self.fidget_m = float(self.declare_parameter("fidget_m", 0.5).value)
+        self.fidget_speed = float(self.declare_parameter("fidget_speed", 0.3).value)   # m/s
         # perception:=false when the robot sees people itself (MuJoCo cutouts + camera): then we
         # only voice the visitors, and share their positions with MuJoCo through people_file.
         self.perception = self.declare_parameter("perception", True).value
@@ -186,9 +193,12 @@ class SimPeople(Node):
                 d = math.hypot(dx, dy)
                 if d < 0.05:
                     p.walk_to = None
+                    p.home = (p.x, p.y)                     # wandered off: their new spot
                 else:
                     s = min(d, 0.5 * 0.05)
                     p.x, p.y = p.x + dx / d * s, p.y + dy / d * s
+            elif self.fidget_m > 0:
+                self.fidget(p, now)
             if self.robot and now < p.attend_until:
                 p.facing = math.atan2(self.robot[1] - p.y, self.robot[0] - p.x)
             elif now > p.next_turn:
@@ -197,6 +207,24 @@ class SimPeople(Node):
                     p.facing = math.atan2(self.robot[1] - p.y, self.robot[0] - p.x)
                 else:
                     p.facing = self.rng.uniform(-math.pi, math.pi)
+
+    def fidget(self, p: Person, now: float) -> None:
+        talking = now < p.attend_until
+        if p.fidget_to is None and now >= p.next_fidget:
+            r = self.fidget_m * (0.4 if talking else 1.0)
+            a, d = self.rng.uniform(-math.pi, math.pi), self.rng.uniform(0.3, 1.0) * r
+            to = (p.home[0] + d * math.cos(a), p.home[1] + d * math.sin(a))
+            if not self.robot or math.hypot(to[0] - self.robot[0], to[1] - self.robot[1]) > 0.9:
+                p.fidget_to = to                            # never step into the robot
+            p.next_fidget = now + self.rng.uniform(2.0, 6.0)
+        if p.fidget_to:
+            dx, dy = p.fidget_to[0] - p.x, p.fidget_to[1] - p.y
+            d = math.hypot(dx, dy)
+            if d < 0.02:
+                p.fidget_to = None
+            else:
+                s = min(d, self.fidget_speed * 0.05 * (0.5 if talking else 1.0))
+                p.x, p.y = p.x + dx / d * s, p.y + dy / d * s
 
     def write_people_file(self) -> None:
         tmp = self.people_file + ".tmp"

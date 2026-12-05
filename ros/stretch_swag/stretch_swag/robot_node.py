@@ -52,6 +52,7 @@ from .pick import READY, Picker
 from .robot_io.locate import Locator
 
 
+GAZE_PERIOD_S = 0.4         # how often the head corrects toward the face it's looking at
 MAX_FACE_VIEWS = 15         # face embeddings kept per person (the face service keeps up to 20)
 
 
@@ -482,15 +483,15 @@ class SwagRobot(Node):
         """Look people in the eye: tilt (and while talking, pan) the head toward the face we care
         about, so it sits in the middle of the image (tall people up close are near the top edge
         otherwise, seen from below, and recognized badly)."""
-        if not self.gaze or not self.motion_enabled or time.time() - self.last_gaze_t < 1.0:
+        if not self.gaze or not self.motion_enabled or time.time() - self.last_gaze_t < GAZE_PERIOD_S:
             return
         det = None
         if state in (State.LOOKING, State.DONE) and self.candidate is not None:
             target = self.candidate[0]
             near = [d for d in dets if math.hypot(d["x"] - target["x"], d["y"] - target["y"]) < 0.8]
             det = min(near, key=lambda d: d["distance"]) if near else None
-        elif state == State.TALKING and self.robot.target:
-            close = [d for d in dets if d["distance"] < 3.0 and abs(d.get("bearing", 0)) < 0.9]
+        elif state in (State.TALKING, State.GIVING) and self.robot.target:
+            close = [d for d in dets if d["distance"] < 3.0 and abs(d.get("bearing", 0)) < 1.2]
             det = min(close, key=lambda d: d["distance"]) if close else None
         if det is None or "elev" not in det:
             return
@@ -498,12 +499,13 @@ class SwagRobot(Node):
         if tilt is None or pan is None:
             return
         move = {}
-        if abs(det["elev"]) > 0.06:
-            move["head_tilt"] = min(0.5, max(-0.6, tilt + 0.8 * det["elev"]))
-        if state == State.TALKING and abs(det["bearing"] - pan) > 0.12:   # base stands still while talking
-            move["head_pan"] = min(0.9, max(-0.9, det["bearing"]))
+        # small, frequent corrections (not big jumps once a second): the head glides after the face
+        if abs(det["elev"]) > 0.05:
+            move["head_tilt"] = min(0.5, max(-0.6, tilt + 0.7 * det["elev"]))
+        if state in (State.TALKING, State.GIVING) and abs(det["bearing"] - pan) > 0.08:   # base stands still
+            move["head_pan"] = min(0.9, max(-0.9, pan + 0.7 * (det["bearing"] - pan)))
         if move:
-            self.arm.nudge(**move)
+            self.arm.nudge(duration_s=GAZE_PERIOD_S, **move)
             self.last_gaze_t = time.time()
 
     def head_home(self, tilt: float | None = None) -> None:

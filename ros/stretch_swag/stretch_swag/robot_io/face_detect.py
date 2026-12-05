@@ -78,15 +78,23 @@ class FaceDetect(Node):
         self.depth, self.depth_t = None, 0.0
         self.create_subscription(Image, p("depth_topic", "/camera/aligned_depth_to_color/image_raw"),
                                  self.on_depth, qos_profile_sensor_data)
+        # MuJoCo renders depth from the colour camera itself (32FC1, metres) on this topic. On the real
+        # robot that topic is the raw depth sensor's own view (16UC1, not lined up), so only floats count.
+        self.create_subscription(Image, "/camera/depth/image_rect_raw",
+                                 lambda m: m.encoding == "32FC1" and self.on_depth(m), qos_profile_sensor_data)
         self.pub = self.create_publisher(String, "/swag/faces", 10)
         self.debug_pub = self.create_publisher(Image, "/swag/camera_debug", 2)
         self.create_timer(1.0, self.publish_empty_if_stale)
         self.get_logger().info(f"Face detection up (YuNet + SFace, OpenCV {cv2.__version__}, rotate={self.rotate})")
 
     def on_depth(self, msg: Image) -> None:
-        if msg.encoding in ("16UC1", "mono16"):
-            self.depth = np.frombuffer(msg.data, np.uint16).reshape(msg.height, msg.width)
-            self.depth_t = time.time()
+        if msg.encoding in ("16UC1", "mono16"):                    # RealSense: millimetres
+            self.depth = np.frombuffer(msg.data, np.uint16).reshape(msg.height, msg.width).astype(np.float32) / 1000
+        elif msg.encoding == "32FC1":                              # MuJoCo: metres
+            self.depth = np.frombuffer(msg.data, np.float32).reshape(msg.height, msg.width)
+        else:
+            return
+        self.depth_t = time.time()
 
     def depth_at(self, u: float, v: float, half: float, w: int, h: int) -> float | None:
         """Median depth (m) in a small window around pixel (u, v) of the colour image, or None."""
@@ -97,8 +105,8 @@ class FaceDetect(Node):
         r = max(2, int(half * sx))
         x0, y0 = int(u * sx), int(v * sy)
         patch = d[max(0, y0 - r):y0 + r + 1, max(0, x0 - r):x0 + r + 1]
-        good = patch[(patch > 200) & (patch < 8000)]
-        return float(np.median(good)) / 1000.0 if good.size > 5 else None
+        good = patch[(patch > 0.2) & (patch < 8.0)]
+        return float(np.median(good)) if good.size > 5 else None
 
     def on_image(self, msg: Image) -> None:
         now = time.time()

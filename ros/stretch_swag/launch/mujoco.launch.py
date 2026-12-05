@@ -42,6 +42,7 @@ def generate_launch_description():
         "seed": "0",
         "pick_mode": "arm",                # arm: pick the goodie bags for real | mock: just wait
         "stack": "true",
+        "fidget_m": "0.5",                 # visitors shift around their spot (m); 0 = stand still
         "people_file": "/tmp/stretch_swag_people.json",   # where sim_people tells MuJoCo where people are                   # false: only the simulated robot + visitors (run robot.launch.py on top)
     }
     c = {k: LaunchConfiguration(k) for k in args}
@@ -85,7 +86,7 @@ def generate_launch_description():
         # --- the visitors' voices (and where they walk, shared with MuJoCo) ---
         Node(package="stretch_swag", executable="sim_people", output="screen",
              parameters=[{"auto_reply": c["auto_reply"], "perception": False, "people_file": people_file,
-                          "world": c["world"]}]),
+                          "world": c["world"], "fidget_m": c["fidget_m"]}]),
 
         # --- the robot ---
         Node(package="stretch_swag", executable="robot", output="screen", emulate_tty=True,
