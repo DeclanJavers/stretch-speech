@@ -59,6 +59,9 @@ def generate_launch_description():
         "table": "0.0,0.0",                 # where the table is, in odometry (start position = 0,0)
         "arena": "-1.5,-1.5,1.5,1.5",       # wandering area (only if wander:=true)
         "pickup_s": "4.0",
+        "talk_distance": "0.75",            # walk up to this far from a new person's face (m), then talk
+        "safety_distance": "0.5",           # lidar safety stop: something this close in front of the base (m)
+        "confirm_frames": "3",              # a face must be in this many camera frames (within 1.2 s) to count
     }
     c = {k: LaunchConfiguration(k) for k in args}
     here = get_package_share_directory("stretch_swag")
@@ -116,6 +119,9 @@ def generate_launch_description():
             "reply_pause_s": PythonExpression(["0.1 if '", c["mic"], "' == 'true' and '", c["stt"], "' == 'deepgram' else 0.5"]),
             "tick_s": 0.1,
             "standoff": 1.0,
+            "talk_distance": c["talk_distance"],
+            "safety_distance": c["safety_distance"],
+            "confirm_frames": c["confirm_frames"],
             "pick_mode": c["pick_mode"],
             "table_dir_deg": c["table_dir_deg"],
             "handle_top_m": c["handle_top_m"], "marker_to_edge_m": c["marker_to_edge_m"],

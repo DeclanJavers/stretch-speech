@@ -160,8 +160,12 @@ class SwagRobot(Node):
         self.gaze = bool(p("gaze", True))
         self.close_enough_m = float(p("close_enough_m", 0.8))        # blocked this close to the table = arrived
         self.see_range = float(p("see_range", 6.0))                  # notice new faces up to this far ...
-        self.talk_range = float(p("talk_range", 1.6))                # ... walk up until this close, then talk
-        self.talk_distance = float(p("talk_distance", 1.1))          # stop this far from them when walking up
+        self.talk_distance = float(p("talk_distance", 0.75))         # walk up until this close, then talk
+        self.talk_range = self.talk_distance + 0.15                  # already this close: no need to walk
+        # a face counts only if it's in this many camera frames within confirm_window_s, at the same spot
+        # (one frame of something face-like, e.g. a 0.6 score on a poster, isn't enough)
+        self.confirm_frames = int(p("confirm_frames", 3))
+        self.confirm_window_s = float(p("confirm_window_s", 1.2))   # face_detect runs at <= 5 Hz
         self.ignored: list[tuple[float, float, float]] = []          # (x, y, until): spots to skip while looking
         self.motion_enabled = bool(p("motion_enabled", True))        # False: skills "succeed" without moving
         self.driver = BaseDriver(self, p("cmd_vel_topic", "/stretch/cmd_vel"), p("odom_topic", "/odom"),
@@ -200,6 +204,7 @@ class SwagRobot(Node):
 
         self.flags_lock = threading.Lock()   # guards state changes vs. perception flags below
         self.detections: tuple[float, list[dict]] = (0.0, [])
+        self.recent_frames: list[tuple[float, list[dict]]] = []   # the last few seconds of face frames
         self.obstacles: tuple[float, list[list[float]]] = (0.0, [])
         self.scan: tuple[float, LaserScan | None] = (0.0, None)
         self.candidate: tuple[dict, str | None] | None = None   # (face, known pid) found while looking
@@ -327,7 +332,9 @@ class SwagRobot(Node):
 
     def on_faces(self, msg: String) -> None:
         try:
-            self.detections = (time.time(), json.loads(msg.data))
+            now, dets = time.time(), json.loads(msg.data)
+            self.detections = (now, dets)
+            self.recent_frames = [f for f in self.recent_frames if now - f[0] < 3.0] + [(now, dets)]
         except json.JSONDecodeError:
             pass
 
@@ -429,6 +436,12 @@ class SwagRobot(Node):
                 setattr(self, name, value)
                 self.driver.interrupt.set()
 
+    def frames_with(self, det: dict) -> int:
+        """In how many recent camera frames (confirm_window_s) a face was at det's spot."""
+        now = time.time()
+        return sum(1 for t, dets in self.recent_frames if now - t < self.confirm_window_s and
+                   any(math.hypot(d["x"] - det["x"], d["y"] - det["y"]) < 0.4 for d in dets))
+
     def perception_loop(self) -> None:
         while not self.shutdown.is_set():
             self.sleep(0.25)
@@ -441,9 +454,20 @@ class SwagRobot(Node):
                     for det in sorted(dets, key=lambda d: d["distance"]):
                         if det["distance"] > self.see_range or self.is_ignored(det["x"], det["y"]):
                             continue
+                        frames = self.frames_with(det)
+                        if frames < self.confirm_frames:
+                            self.log_once("unconfirmed", f"face? score {det.get('score', 0):.2f} at "
+                                          f"{det['distance']:.2f} m ({det.get('by', '?')}) in {frames} frame(s) "
+                                          f"so far: waiting for {self.confirm_frames}", 1.0)
+                            continue
                         pid, _ = self.faces.identify(self.face_of(det))
                         person = self.registry.get(pid)
                         if pid is None or (person and person.outcome == "missed"):
+                            self.get_logger().info(
+                                f"candidate: score {det.get('score', 0):.2f} at {det['distance']:.2f} m "
+                                f"({det.get('by', '?')}; size says {det.get('by_size', 0):.2f} m), "
+                                f"bearing {math.degrees(det.get('bearing', 0)):+.0f} deg, at ({det['x']:.2f}, "
+                                f"{det['y']:.2f}), {frames} frames, {'known as ' + pid if pid else 'new face'}")
                             self.walkup_views = [det]
                             self.set_flag(state, "candidate", (det, pid))
                             break
@@ -655,25 +679,26 @@ class SwagRobot(Node):
         self.driver.interrupt.clear()
         target = (det["x"], det["y"])
         if det["distance"] > self.talk_range:
-            self.get_logger().info(f"new face {det['distance']:.1f} m away: walking over")
+            self.get_logger().info(f"new face {det['distance']:.1f} m away: walking to {self.talk_distance:.2f} m")
             self.driver.go_to(*target, stop_distance=self.talk_distance)
-            det, known = self.face_near(target)
-            if det is None:
-                t, dets = self.detections
-                pose = self.driver.pose()
-                seen = ", ".join(f"{d['distance']:.1f} m at ({d['x']:.1f}, {d['y']:.1f})" for d in dets) or "no faces"
-                self.get_logger().info(f"nobody at ({target[0]:.1f}, {target[1]:.1f}) any more (robot at "
-                                       f"({pose[0]:.1f}, {pose[1]:.1f}); sees {seen}): looking elsewhere")
-                self.ignored.append((*target, time.time() + 30.0))
-                self.candidate = None
-                return False
-            person = self.registry.get(known) if known else None
-            if person and person.outcome != "missed":
-                self.get_logger().info(f"up close it's {person.id} ({person.label()}), already met: looking elsewhere")
-                self.ignored.append((det["x"], det["y"], time.time() + 120.0))
-                self.candidate = None
-                return False
-            self.candidate = (det, known)
+        # always check up close that it's a real, new face (also when they were close already)
+        det, known = self.face_near(target)
+        if det is None:
+            t, dets = self.detections
+            pose = self.driver.pose()
+            seen = ", ".join(f"{d['distance']:.1f} m at ({d['x']:.1f}, {d['y']:.1f})" for d in dets) or "no faces"
+            self.get_logger().info(f"nobody at ({target[0]:.1f}, {target[1]:.1f}) any more (robot at "
+                                   f"({pose[0]:.1f}, {pose[1]:.1f}); sees {seen}): looking elsewhere")
+            self.ignored.append((*target, time.time() + 30.0))
+            self.candidate = None
+            return False
+        person = self.registry.get(known) if known else None
+        if person and person.outcome != "missed":
+            self.get_logger().info(f"up close it's {person.id} ({person.label()}), already met: looking elsewhere")
+            self.ignored.append((det["x"], det["y"], time.time() + 120.0))
+            self.candidate = None
+            return False
+        self.candidate = (det, known)
         self.take_candidate()
         return True
 
@@ -685,6 +710,7 @@ class SwagRobot(Node):
             t, dets = self.detections
             near = [d for d in dets if time.time() - t < 0.6 and d["distance"] <= self.talk_range + 0.7
                     and math.hypot(d["x"] - target[0], d["y"] - target[1]) < 1.2]
+            near = [d for d in near if self.frames_with(d) >= self.confirm_frames]
             if near:
                 det = min(near, key=lambda d: d["distance"])
                 try:

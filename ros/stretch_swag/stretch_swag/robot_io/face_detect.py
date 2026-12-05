@@ -167,6 +167,7 @@ class FaceDetect(Node):
             else:
                 elev = math.atan2(cy - v, fy)
             faces.append({**where, "elev": round(elev, 3), "embedding": [round(float(v), 4) for v in emb], "face_px": int(bw),
+                          "by": src, "by_size": round(float(by_size), 2),
                           "score": round(float(f[-1]), 2), "thumb": base64.b64encode(jpg).decode() if ok else None})
             boxes.append((int(x), int(y), int(bw), int(bh), where["distance"]))
         self.pub.publish(String(data=json.dumps(faces)))

@@ -218,6 +218,9 @@ Use the same table numbers that worked in the pick-up test.
 | `grasp_offset_m` | 0.0 | shifts the grab point toward the robot (+) or away (−) from the bag's middle. Pinched-top bags: 0 |
 | `clearance_m` | 0.24 | how close the robot's centre drives to the table edge before turning side-on (at least 0.18 so it can turn) |
 | `holding_above` | -0.12 | gripper reading above which it counts as holding something (`pick_test` logs the reading) |
+| `talk_distance` | 0.75 | walks up to this far from a new person's face (m), checks it's really them, then talks |
+| `confirm_frames` | 3 | a face must show up in this many camera frames (within 1.2 s) before the robot goes for it |
+| `safety_distance` | 0.5 | lidar safety stop: brakes if anything is this close in front of the base (m) |
 | `linear_speed` | 0.15 | driving speed, m/s |
 | `angular_speed` | 0.5 | turning speed, rad/s |
 | `scan_topic` | /scan_filtered | lidar topic for the safety stop |
