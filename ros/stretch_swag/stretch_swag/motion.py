@@ -110,6 +110,11 @@ class BaseDriver:
         msg.linear.x, msg.angular.z = float(v), float(w)
         self.pub.publish(msg)
 
+    def velocity(self, v: float, w: float) -> None:
+        """Drive at (v m/s, w rad/s) until the next call (the caller loops, checks safety, then stop())."""
+        if not self.dry_run:
+            self._publish(v, w)
+
     def _aborted(self):
         if self.cancel.is_set():
             return {"success": False, "reason": "cancelled"}

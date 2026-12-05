@@ -161,11 +161,12 @@ class SwagRobot(Node):
         self.close_enough_m = float(p("close_enough_m", 0.8))        # blocked this close to the table = arrived
         self.see_range = float(p("see_range", 6.0))                  # notice new faces up to this far ...
         self.talk_distance = float(p("talk_distance", 0.75))         # walk up until this close, then talk
-        self.talk_range = self.talk_distance + 0.15                  # already this close: no need to walk
         # a face counts only if it's in this many camera frames within confirm_window_s, at the same spot
         # (one frame of something face-like, e.g. a 0.6 score on a poster, isn't enough)
         self.confirm_frames = int(p("confirm_frames", 3))
         self.confirm_window_s = float(p("confirm_window_s", 1.2))   # face_detect runs at <= 5 Hz
+        self.lost_s = float(p("lost_s", 1.0))                        # walking up: face gone this long = give up
+        self.blocked_give_up_s = float(p("blocked_give_up_s", 1.5))  # walking up: blocked this long = give up
         self.ignored: list[tuple[float, float, float]] = []          # (x, y, until): spots to skip while looking
         self.motion_enabled = bool(p("motion_enabled", True))        # False: skills "succeed" without moving
         self.driver = BaseDriver(self, p("cmd_vel_topic", "/stretch/cmd_vel"), p("odom_topic", "/odom"),
@@ -621,7 +622,9 @@ class SwagRobot(Node):
         self.remember_look(person, det)
         self.robot.target = person.id
         self.last_new_person_t = time.time()
-        self.turn_toward(det["x"], det["y"])
+        pose = self.driver.pose()
+        if pose and abs(det.get("bearing", 0.0)) > 0.25:          # well off-centre: face them
+            self.driver.turn_to(pose[2] + det["bearing"])
         self.fire(Trigger.NEW_PERSON)
 
     def do_looking(self) -> None:
@@ -673,25 +676,62 @@ class SwagRobot(Node):
         return any(math.hypot(x - zx, y - zy) < 0.8 for zx, zy, _ in self.ignored)
 
     def approach_candidate(self) -> bool:
-        """Walk up to the new face, check up close that it really is someone new, then start
-        the conversation (True). False: nobody there / someone we already served; keep looking."""
+        """The simple rule: a new face in view -> drive forward, steering by where the face is in the
+        latest camera frame (robot-relative, so no odometry / map positions that go stale while the
+        robot was still spinning), and talk once it's within talk_distance. Face out of view for
+        lost_s, or something in the way short of them -> back to looking (True = talking now)."""
         det, known = self.candidate
         self.driver.interrupt.clear()
-        target = (det["x"], det["y"])
-        if det["distance"] > self.talk_range:
-            self.get_logger().info(f"new face {det['distance']:.1f} m away: walking to {self.talk_distance:.2f} m")
-            self.driver.go_to(*target, stop_distance=self.talk_distance)
-        # always check up close that it's a real, new face (also when they were close already)
-        det, known = self.face_near(target)
-        if det is None:
-            t, dets = self.detections
-            pose = self.driver.pose()
-            seen = ", ".join(f"{d['distance']:.1f} m at ({d['x']:.1f}, {d['y']:.1f})" for d in dets) or "no faces"
-            self.get_logger().info(f"nobody at ({target[0]:.1f}, {target[1]:.1f}) any more (robot at "
-                                   f"({pose[0]:.1f}, {pose[1]:.1f}); sees {seen}): looking elsewhere")
-            self.ignored.append((*target, time.time() + 30.0))
-            self.candidate = None
-            return False
+        self.get_logger().info(f"new face {det['distance']:.2f} m ahead (bearing "
+                               f"{math.degrees(det['bearing']):+.0f} deg): walking forward")
+        last_seen, blocked_since, last_log = time.time(), None, 0.0
+        try:
+            while not self.shutdown.is_set() and self.motion_enabled:
+                now = time.time()
+                face = self.same_face(det)
+                if face is not None:
+                    det, last_seen = face, now
+                    self.candidate = (det, known)          # gaze + walk-up views follow it
+                elif now - last_seen > self.lost_s:
+                    self.get_logger().info(f"lost the face ({now - last_seen:.1f} s out of view): looking again")
+                    self.candidate = None
+                    return False
+                if det["distance"] <= self.talk_distance:
+                    self.get_logger().info(f"face at {det['distance']:.2f} m: close enough")
+                    break
+                reason = self.safety_check()
+                if reason:
+                    self.driver.stop()
+                    if det["distance"] <= self.talk_distance + 0.35:
+                        self.get_logger().info(f"{reason}, face at {det['distance']:.2f} m: that's them, close enough")
+                        break
+                    blocked_since = blocked_since or now
+                    if now - blocked_since > self.blocked_give_up_s:
+                        self.get_logger().info(f"{reason} with the face still {det['distance']:.2f} m away: "
+                                               "skipping them for now, looking again")
+                        self.ignored.append((det["x"], det["y"], time.time() + 30.0))
+                        self.candidate = None
+                        return False
+                    self.sleep(0.05)
+                    continue
+                blocked_since = None
+                bearing = det["bearing"] if face is not None else 0.0      # out of view for a moment: straight on
+                w = max(-0.4, min(0.4, 1.0 * bearing))
+                ahead = det["distance"] - self.talk_distance
+                v = 0.0 if abs(bearing) > 0.5 else max(0.05, min(self.driver.linear_speed, 0.6 * ahead))
+                self.driver.velocity(v, w)
+                if now - last_log > 1.0:
+                    last_log = now
+                    self.get_logger().info(f"  walking: face {det['distance']:.2f} m, bearing "
+                                           f"{math.degrees(bearing):+.0f} deg -> v {v:.2f} m/s, w {w:+.2f} rad/s")
+                self.sleep(0.05)
+        finally:
+            self.driver.stop()
+        # up close: who is it really?
+        try:
+            known, _ = self.faces.identify(self.face_of(det))
+        except FaceServiceError as e:
+            self.warn_once("faces", f"face service: {e}")
         person = self.registry.get(known) if known else None
         if person and person.outcome != "missed":
             self.get_logger().info(f"up close it's {person.id} ({person.label()}), already met: looking elsewhere")
@@ -702,25 +742,19 @@ class SwagRobot(Node):
         self.take_candidate()
         return True
 
-    def face_near(self, target, wait_s: float = 3.0):
-        """The face closest to `target` within reach, identified up close: (det, person_id) or (None, None)."""
-        self.turn_toward(*target)
-        deadline = time.time() + wait_s
-        while time.time() < deadline and not self.shutdown.is_set():
-            t, dets = self.detections
-            near = [d for d in dets if time.time() - t < 0.6 and d["distance"] <= self.talk_range + 0.7
-                    and math.hypot(d["x"] - target[0], d["y"] - target[1]) < 1.2]
-            near = [d for d in near if self.frames_with(d) >= self.confirm_frames]
-            if near:
-                det = min(near, key=lambda d: d["distance"])
-                try:
-                    pid, _ = self.faces.identify(self.face_of(det))
-                except FaceServiceError as e:
-                    self.warn_once("faces", f"face service: {e}")
-                    pid = None
-                return det, pid
-            self.sleep(0.2)
-        return None, None
+    def same_face(self, det: dict) -> dict | None:
+        """The face in the latest camera frame that is `det` (closest to it, robot-relative), or None."""
+        t, dets = self.detections
+        if time.time() - t > 0.6:
+            return None
+        px, py = det["distance"] * math.cos(det["bearing"]), det["distance"] * math.sin(det["bearing"])
+        best, best_d = None, 0.5
+        for d in dets:
+            dx = d["distance"] * math.cos(d["bearing"]) - px
+            dy = d["distance"] * math.sin(d["bearing"]) - py
+            if math.hypot(dx, dy) < best_d:
+                best, best_d = d, math.hypot(dx, dy)
+        return best
 
     def go_to_around(self, x: float, y: float, stop_distance: float = 0.0, detours: int = 4) -> dict:
         """go_to, but when something stays in the way (someone standing between the robot and the
