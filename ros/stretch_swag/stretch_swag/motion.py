@@ -15,9 +15,11 @@ Safety: `safety()` is called each step while driving forward; if it returns a re
 (someone within 0.6 m ahead), the base stops and waits; blocked for too long = failure.
 """
 
+import bisect
 import math
 import threading
 import time
+from collections import deque
 from typing import Callable
 
 from geometry_msgs.msg import Twist
@@ -79,6 +81,7 @@ class BaseDriver:
         self._pose = None
         self._pose_t = 0.0
         self._lock = threading.Lock()
+        self._yaws: deque[tuple[float, float]] = deque(maxlen=400)   # (odom stamp, yaw): the last ~10 s
         node.create_subscription(Odometry, odom_topic, self._on_odom, 10)
 
     # ---- odometry --------------------------------------------------------------
@@ -87,6 +90,23 @@ class BaseDriver:
         with self._lock:
             self._pose = (p.position.x, p.position.y, yaw_of(p.orientation))
             self._pose_t = time.monotonic()
+            self._yaws.append((msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9, self._pose[2]))
+
+    def yaw_at(self, stamp: float | None) -> float | None:
+        """Which way the robot faced at `stamp` (ROS time, e.g. a camera image's), from the odometry
+        history; None if that's not in the history (then the caller can only use the current yaw)."""
+        with self._lock:
+            hist = list(self._yaws)
+        if stamp is None or len(hist) < 2 or not hist[0][0] - 0.05 <= stamp <= hist[-1][0] + 0.2:
+            return None
+        i = bisect.bisect_left([t for t, _ in hist], stamp)
+        if i <= 0:
+            return hist[0][1]
+        if i >= len(hist):
+            return hist[-1][1]
+        (t0, y0), (t1, y1) = hist[i - 1], hist[i]
+        f = (stamp - t0) / (t1 - t0) if t1 > t0 else 0.0
+        return wrap(y0 + f * wrap(y1 - y0))
 
     def pose(self):
         """(x, y, yaw), or None if odometry is missing or stale."""

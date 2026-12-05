@@ -163,7 +163,7 @@ class SwagRobot(Node):
         self.talk_distance = float(p("talk_distance", 0.75))         # walk up until this close, then talk
         # a face counts only if it's in this many camera frames within confirm_window_s, at the same spot
         # (one frame of something face-like, e.g. a 0.6 score on a poster, isn't enough)
-        self.confirm_frames = int(p("confirm_frames", 3))
+        self.confirm_frames = int(p("confirm_frames", 2))
         self.confirm_window_s = float(p("confirm_window_s", 1.2))   # face_detect runs at <= 5 Hz
         self.lost_s = float(p("lost_s", 1.0))                        # walking up: face gone this long = give up
         self.blocked_give_up_s = float(p("blocked_give_up_s", 1.5))  # walking up: blocked this long = give up
@@ -623,8 +623,9 @@ class SwagRobot(Node):
         self.robot.target = person.id
         self.last_new_person_t = time.time()
         pose = self.driver.pose()
-        if pose and abs(det.get("bearing", 0.0)) > 0.25:          # well off-centre: face them
-            self.driver.turn_to(pose[2] + det["bearing"])
+        bearing = self.bearing_now(det)
+        if pose and abs(bearing) > 0.25:                          # well off-centre: face them
+            self.driver.turn_to(pose[2] + bearing)
         self.fire(Trigger.NEW_PERSON)
 
     def do_looking(self) -> None:
@@ -682,8 +683,12 @@ class SwagRobot(Node):
         lost_s, or something in the way short of them -> back to looking (True = talking now)."""
         det, known = self.candidate
         self.driver.interrupt.clear()
-        self.get_logger().info(f"new face {det['distance']:.2f} m ahead (bearing "
-                               f"{math.degrees(det['bearing']):+.0f} deg): walking forward")
+        stamp = det.get("stamp")
+        self.get_logger().info(f"new face {det['distance']:.2f} m ahead: {math.degrees(det['bearing']):+.0f} deg in "
+                               f"the photo" + (f" taken {self.get_clock().now().nanoseconds * 1e-9 - stamp:.2f} s ago"
+                                               if stamp else "")
+                               + f", {math.degrees(self.bearing_now(det)):+.0f} deg from where the robot points now: "
+                               "walking forward")
         last_seen, blocked_since, last_log = time.time(), None, 0.0
         try:
             while not self.shutdown.is_set() and self.motion_enabled:
@@ -715,7 +720,7 @@ class SwagRobot(Node):
                     self.sleep(0.05)
                     continue
                 blocked_since = None
-                bearing = det["bearing"] if face is not None else 0.0      # out of view for a moment: straight on
+                bearing = self.bearing_now(det)       # out of view for a moment: still toward where it last was
                 w = max(-0.4, min(0.4, 1.0 * bearing))
                 ahead = det["distance"] - self.talk_distance
                 v = 0.0 if abs(bearing) > 0.5 else max(0.05, min(self.driver.linear_speed, 0.6 * ahead))
@@ -742,16 +747,31 @@ class SwagRobot(Node):
         self.take_candidate()
         return True
 
+    def bearing_now(self, det: dict) -> float:
+        """Where the face is now, relative to the robot's nose (rad, + = left): its bearing in the
+        photo, minus however far the robot has turned since that photo was taken (the image's
+        timestamp vs. the odometry history). Spinning at 20 deg/s, a face that took 0.5 s to
+        notice is otherwise ~10 deg off."""
+        pose = self.driver.pose()
+        then = self.driver.yaw_at(det.get("stamp"))
+        if pose is None or then is None:
+            self.warn_once("stamp", "can't line up face photos with odometry (camera and odom clocks differ?): "
+                                    "steering by the bearing in the photo")
+            return det["bearing"]
+        return wrap(then + det["bearing"] - pose[2])
+
     def same_face(self, det: dict) -> dict | None:
         """The face in the latest camera frame that is `det` (closest to it, robot-relative), or None."""
         t, dets = self.detections
         if time.time() - t > 0.6:
             return None
-        px, py = det["distance"] * math.cos(det["bearing"]), det["distance"] * math.sin(det["bearing"])
+        b = self.bearing_now(det)
+        px, py = det["distance"] * math.cos(b), det["distance"] * math.sin(b)
         best, best_d = None, 0.5
         for d in dets:
-            dx = d["distance"] * math.cos(d["bearing"]) - px
-            dy = d["distance"] * math.sin(d["bearing"]) - py
+            bd = self.bearing_now(d)
+            dx = d["distance"] * math.cos(bd) - px
+            dy = d["distance"] * math.sin(bd) - py
             if math.hypot(dx, dy) < best_d:
                 best, best_d = d, math.hypot(dx, dy)
         return best

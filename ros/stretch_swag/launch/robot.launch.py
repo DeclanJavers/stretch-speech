@@ -61,7 +61,7 @@ def generate_launch_description():
         "pickup_s": "4.0",
         "talk_distance": "0.75",            # walk up to this far from a new person's face (m), then talk
         "safety_distance": "0.5",           # lidar safety stop: something this close in front of the base (m)
-        "confirm_frames": "3",              # a face must be in this many camera frames (within 1.2 s) to count
+        "confirm_frames": "2",              # a face must be in this many camera frames (within 1.2 s) to count
     }
     c = {k: LaunchConfiguration(k) for k in args}
     here = get_package_share_directory("stretch_swag")
