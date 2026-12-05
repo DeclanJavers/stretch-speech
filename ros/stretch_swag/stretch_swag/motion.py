@@ -25,7 +25,11 @@ from nav_msgs.msg import Odometry
 
 RATE_HZ = 20.0
 ODOM_STALE_S = 1.0
-CLEAR_S = 1.0        # after being blocked, the way must stay clear this long before driving on
+CLEAR_S = 0.5        # after being blocked, the way must stay clear this long before driving on
+MAX_ACCEL = 0.5      # m/s^2: speed up gently (slowing down is never limited: stops stay immediate)
+MAX_ANG_ACCEL = 2.0  # rad/s^2
+TURN_FIRST = 0.35    # rad (20 deg): further off than this, turn in place before driving
+NEAR_PERSON_M = 0.3  # walking up to someone: blocked this close to the stop point = arrived (it's them)
 
 
 def yaw_of(q) -> float:
@@ -59,8 +63,11 @@ def drive_command(dx: float, dy: float, yaw: float, stop_distance: float, tolera
             return None, 0.0
         return math.copysign(clamp(0.8 * abs(along), 0.04, max_v), along), 0.0
     heading_err = wrap(math.atan2(dy, dx) - yaw)
-    v = clamp(0.8 * dist, 0.05, max_v) if abs(heading_err) < 0.6 else 0.0
-    return v, clamp(2.0 * heading_err, -max_w, max_w)
+    # slow down while still turning (no wide arcs); a gentle steering gain with a 1 deg deadband
+    # keeps a straight line straight instead of wobbling on odometry noise
+    v = clamp(0.8 * dist, 0.05, max_v) * math.cos(heading_err) if abs(heading_err) < 0.6 else 0.0
+    w = 0.0 if abs(heading_err) < 0.02 else clamp(1.2 * heading_err, -max_w, max_w)
+    return v, w
 
 
 class BaseDriver:
@@ -78,6 +85,7 @@ class BaseDriver:
         self.interrupt = threading.Event()    # perception: stop the current move
         self._pose = None
         self._pose_t = 0.0
+        self._cmd = (0.0, 0.0)                # last (v, w) sent while moving: ramps start from it
         self._lock = threading.Lock()
         node.create_subscription(Odometry, odom_topic, self._on_odom, 10)
 
@@ -105,6 +113,20 @@ class BaseDriver:
         return None
 
     # ---- skills ----------------------------------------------------------------
+    def _ramped(self, v: float, w: float) -> tuple[float, float]:
+        """(v, w) with speeding up limited to MAX_ACCEL / MAX_ANG_ACCEL; slowing down is immediate."""
+        dt = 1.0 / RATE_HZ
+
+        def limit(new: float, old: float, rate: float) -> float:
+            if new * old < 0:
+                old = 0.0                     # changing direction: from a standstill
+            if abs(new) > abs(old):
+                return math.copysign(min(abs(new), abs(old) + rate * dt), new)
+            return new
+
+        self._cmd = (limit(v, self._cmd[0], MAX_ACCEL), limit(w, self._cmd[1], MAX_ANG_ACCEL))
+        return self._cmd
+
     def _publish(self, v: float, w: float) -> None:
         msg = Twist()
         msg.linear.x, msg.angular.z = float(v), float(w)
@@ -142,7 +164,7 @@ class BaseDriver:
                 w = clamp(2.0 * err, -self.angular_speed, self.angular_speed)
                 if abs(w) < 0.15:
                     w = math.copysign(0.15, err)
-                self._publish(0.0, w)
+                self._publish(*self._ramped(0.0, w))
                 time.sleep(1.0 / RATE_HZ)
         finally:
             self.stop()
@@ -201,7 +223,7 @@ class BaseDriver:
                     return {"success": True, "reason": ""}
                 if time.monotonic() - t0 > timeout_s:
                     return {"success": False, "reason": "turn timeout"}
-                self._publish(0.0, w)
+                self._publish(*self._ramped(0.0, w))
                 time.sleep(1.0 / RATE_HZ)
         finally:
             self.stop()
@@ -215,9 +237,10 @@ class BaseDriver:
             return {"success": False, "reason": "no odometry"}
         if math.hypot(x - p[0], y - p[1]) <= stop_distance + tolerance:
             return {"success": True, "reason": "already there"}
-        r = self.turn_to(math.atan2(y - p[1], x - p[0]), tolerance=0.1)
-        if not r["success"]:
-            return r
+        if abs(wrap(math.atan2(y - p[1], x - p[0]) - p[2])) > TURN_FIRST:
+            r = self.turn_to(math.atan2(y - p[1], x - p[0]), tolerance=0.05)   # face it squarely, then go straight
+            if not r["success"]:
+                return r
         t0 = time.monotonic()
         blocked_since = clear_since = None
         last_reason = ""
@@ -239,7 +262,12 @@ class BaseDriver:
                 if reason or (blocked_since is not None and now - (clear_since or now) < CLEAR_S):
                     # Blocked, or not clear for long enough yet: a reading flickering at the edge of
                     # the safety distance must not make the robot inch forward (nor reset the timeout).
+                    self._cmd = (0.0, 0.0)
                     self._publish(0.0, 0.0)
+                    if reason and stop_distance > 0 and dist <= NEAR_PERSON_M:
+                        # walking up to someone: what's in the way this close is them. Arrived
+                        # (otherwise it would wait, then "step aside" from the person it came to).
+                        return {"success": True, "reason": "close enough (someone right in front)"}
                     if reason:
                         clear_since = None
                         last_reason = reason
@@ -254,7 +282,7 @@ class BaseDriver:
                 v, w = drive_command(dx, dy, p[2], stop_distance, tolerance, self.linear_speed, self.angular_speed)
                 if v is None:
                     return {"success": True, "reason": ""}
-                self._publish(v, w)
+                self._publish(*self._ramped(v, w))
                 time.sleep(1.0 / RATE_HZ)
         finally:
             self.stop()
@@ -281,6 +309,7 @@ class BaseDriver:
             self.stop()
 
     def stop(self) -> None:
+        self._cmd = (0.0, 0.0)
         for _ in range(3):
             try:
                 self._publish(0.0, 0.0)

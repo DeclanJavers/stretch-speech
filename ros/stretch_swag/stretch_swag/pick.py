@@ -91,6 +91,7 @@ class Picker:
         # fingers stopped above this angle (rad) = something between them. Calibrate on the real robot:
         # pick_test logs "gripper at X" for a miss and for a grab; set it halfway between
         self.holding_above = float(params.get("holding_above", HOLDING_ABOVE))
+        self.handover_reach = float(params.get("handover_reach_m", 0.45))
         self.next_slot: dict[str, int] = {}                     # item -> its lane's first slot with a bag
         self.taken: dict[str, tuple[float, float]] = {}          # item -> where its bag stood (lane coords)
 
@@ -361,12 +362,16 @@ class Picker:
             self.driver.drive_distance(distance - moved, speed_mps=0.03)
 
     def hand_over(self, person_xy, wait_s: float) -> dict:
-        """Turn the arm side toward the person, hold the bag out, let go after wait_s."""
+        """Turn the arm side toward the person (skipped if already there), keep looking at them,
+        hold the bag out, let go after wait_s."""
         pose = self.driver.pose()
         if pose:
             toward = math.atan2(person_xy[1] - pose[1], person_xy[0] - pose[0])
-            self.driver.turn_to(toward + math.pi / 2)
-        self.arm.move(arm=0.35, lift=0.95)
+            heading = toward + math.pi / 2              # the arm sticks out of the robot's right side
+            if abs(math.atan2(math.sin(heading - pose[2]), math.cos(heading - pose[2]))) > math.radians(10):
+                self.driver.turn_to(heading)
+            self.arm.nudge(head_pan=-math.pi / 2, head_tilt=0.1)   # eyes on them while the arm goes out
+        self.arm.move(arm=self.handover_reach, lift=0.95)
         time.sleep(wait_s)
         self.arm.move(gripper=GRIPPER_OPEN)
         time.sleep(1.0)

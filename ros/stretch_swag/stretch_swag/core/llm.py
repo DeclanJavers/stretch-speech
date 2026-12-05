@@ -100,18 +100,30 @@ class Reply:
 _JUNK = re.compile(r"<\|?/?(tool_call|think)\|?>.*", re.S)   # stray template markup in the text
 
 
+# A reply can hold several tool calls (Claude sometimes says the line *and* fetches in one go).
+# The action wins: fetching or ending matters more than talking, and talking more than waiting.
+_PRIORITY = {"fetch_item": 0, "end_conversation": 1, "say_to_visitor": 2, "wait_for_visitor": 3}
+
+
+def _args(fn: dict) -> dict:
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except json.JSONDecodeError:
+        args = {}
+    return args if isinstance(args, dict) else {}
+
+
 def parse_message(msg: dict, allowed: list[str]) -> Reply:
     reply = Reply(speech=_JUNK.sub("", msg.get("content") or "").strip())
-    for call in msg.get("tool_calls") or []:
-        fn = call.get("function") or {}
-        if fn.get("name") in allowed:
-            try:
-                args = json.loads(fn.get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            reply.tool, reply.args = fn["name"], args if isinstance(args, dict) else {}
-            reply.call_id = call.get("id") or f"call_{next(_ids)}"
-            break
+    calls = [c for c in msg.get("tool_calls") or [] if (c.get("function") or {}).get("name") in allowed]
+    if calls:
+        chosen = min(calls, key=lambda c: _PRIORITY.get(c["function"]["name"], len(_PRIORITY)))  # ties: first
+        # a say_to_visitor next to the action is its spoken line if the action has none of its own
+        spoken = next((str(_args(c["function"]).get("text") or "").strip() for c in calls
+                       if c["function"]["name"] == "say_to_visitor"), "")
+        reply.speech = spoken or reply.speech
+        reply.tool, reply.args = chosen["function"]["name"], _args(chosen["function"])
+        reply.call_id = chosen.get("id") or f"call_{next(_ids)}"
     if reply.tool == "say_to_visitor":
         reply.speech, reply.tool = str(reply.args.get("text") or reply.speech).strip(), None   # plain speech
     elif reply.tool in ("fetch_item", "end_conversation"):

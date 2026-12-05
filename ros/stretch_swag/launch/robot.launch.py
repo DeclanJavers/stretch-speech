@@ -54,8 +54,11 @@ def generate_launch_description():
         "slot_pitch_m": "0.17",             # bag to bag in a lane (MEASURE, middle to middle; 6" bags + a gap)
         "scan_topic": "/scan_filtered",
         "scan_yaw_offset": "tf",            # lidar mounting: from TF, or an angle to override (STRETCH-TEST.md)
-        "linear_speed": "0.15",             # m/s
-        "angular_speed": "0.5",             # rad/s
+        "linear_speed": "0.25",             # m/s (0.15 felt sluggish; Stretch is fine at 0.3)
+        "angular_speed": "0.8",             # rad/s
+        "talk_distance": "0.8",             # stop this far (robot centre to their face) when walking up to talk
+        "standoff": "0.75",                 # ... and when coming back with their item (close enough to take it)
+        "handover_reach_m": "0.45",         # arm extension when holding the bag out (max ~0.5)
         "table": "0.0,0.0",                 # where the table is, in odometry (start position = 0,0)
         "arena": "-1.5,-1.5,1.5,1.5",       # wandering area (only if wander:=true)
         "pickup_s": "4.0",
@@ -115,7 +118,9 @@ def generate_launch_description():
             # Deepgram already waited for the end of the turn, so reply right away; Whisper/typing: a short pause
             "reply_pause_s": PythonExpression(["0.1 if '", c["mic"], "' == 'true' and '", c["stt"], "' == 'deepgram' else 0.5"]),
             "tick_s": 0.1,
-            "standoff": 1.0,
+            "standoff": c["standoff"],
+            "talk_distance": c["talk_distance"],
+            "handover_reach_m": c["handover_reach_m"],
             "pick_mode": c["pick_mode"],
             "table_dir_deg": c["table_dir_deg"],
             "handle_top_m": c["handle_top_m"], "marker_to_edge_m": c["marker_to_edge_m"],

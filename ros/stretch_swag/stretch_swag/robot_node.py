@@ -106,7 +106,7 @@ class SwagRobot(Node):
         self.table = parse_floats(p("table", "0.0,0.0"))
         self.arena = parse_floats(p("arena", "1.0,-3.0,6.0,3.0"))           # xmin, ymin, xmax, ymax
         self.approach_range = float(p("approach_range", 2.5))
-        self.standoff = float(p("standoff", 1.0))                            # stop this far from a person
+        self.standoff = float(p("standoff", 0.75))                           # stop this far from a person
         self.safety_distance = float(p("safety_distance", 0.6))
         self.tick_s = float(p("tick_s", 0.5))
         self.no_response_s = float(p("no_response_s", 20.0))
@@ -121,6 +121,9 @@ class SwagRobot(Node):
         self.max_fetch_failures = int(p("max_fetch_failures", 2))   # per person, then give up politely
         self.handover_s = float(p("handover_s", 3.0))
         self.giving_chat_s = float(p("giving_chat_s", 6.0))
+        self.move_early_s = float(p("move_early_s", 2.0))   # start driving off this long before the fetch line ends
+        self.narrate = bool(p("narrate", True))             # short status lines during a fetch
+        self.search_spot_s = float(p("search_spot_s", 2.5))  # back at their spot: look there this long first
         self.rng = random.Random(int(p("seed", 0)) or None)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         run_dir = pathlib.Path(p("log_dir", str(pathlib.Path.home() / ".ros" / "stretch_swag"))) / f"run-{stamp}"
@@ -159,8 +162,8 @@ class SwagRobot(Node):
         self.gaze = bool(p("gaze", True))
         self.close_enough_m = float(p("close_enough_m", 0.8))        # blocked this close to the table = arrived
         self.see_range = float(p("see_range", 6.0))                  # notice new faces up to this far ...
-        self.talk_range = float(p("talk_range", 1.6))                # ... walk up until this close, then talk
-        self.talk_distance = float(p("talk_distance", 1.1))          # stop this far from them when walking up
+        self.talk_range = float(p("talk_range", 1.1))                # ... walk up until this close, then talk
+        self.talk_distance = float(p("talk_distance", 0.8))          # stop this far from them when walking up
         self.ignored: list[tuple[float, float, float]] = []          # (x, y, until): spots to skip while looking
         self.motion_enabled = bool(p("motion_enabled", True))        # False: skills "succeed" without moving
         self.driver = BaseDriver(self, p("cmd_vel_topic", "/stretch/cmd_vel"), p("odom_topic", "/odom"),
@@ -192,6 +195,7 @@ class SwagRobot(Node):
             "grip_depth_m": float(p("grip_depth_m", 0.04)),
             "grasp_offset_m": float(p("grasp_offset_m", 0.0)),
             "holding_above": float(p("holding_above", -0.12)),
+            "handover_reach_m": float(p("handover_reach_m", 0.45)),
         }, on_table=lambda yaw: self.table_facing_pub.publish(Float64(data=float(yaw))))
         self.create_timer(1.0, lambda: self.picker.facing is not None and self.table_facing_pub.publish(
             Float64(data=float(self.picker.facing))))
@@ -296,10 +300,25 @@ class SwagRobot(Node):
             "state": self.robot.state.value, "target": self.robot.target, "held_item": self.robot.held_item,
             "people": people})))
 
-    def turn_toward(self, x: float, y: float) -> None:
+    def turn_toward(self, x: float, y: float, heading_offset: float = 0.0) -> None:
+        """Face (x, y), or put it `heading_offset` off the nose; skipped if within 10 deg already
+        (a tiny correction turn just looks twitchy)."""
         pose = self.driver.pose()
         if pose:
-            self.driver.turn_to(math.atan2(y - pose[1], x - pose[0]))
+            heading = math.atan2(y - pose[1], x - pose[0]) + heading_offset
+            if abs(wrap(heading - pose[2])) > math.radians(10):
+                self.driver.turn_to(heading)
+
+    def announce(self, text: str) -> None:
+        """A short status line while busy (no LLM, no listening): spoken, and logged as an aside so
+        the LLM sees it inside the fetch's result, not as a turn of the conversation."""
+        if not self.narrate:
+            return
+        person = self.target()
+        pid = person.id if person else None
+        self.speaker.say(text, pid)
+        self.speaker.done(pid)
+        self.log.append("said", pid, text=text, aside=True)
 
     def wait_speech_done(self, limit_s: float = 8.0) -> None:
         end = time.time() + limit_s
@@ -741,7 +760,17 @@ class SwagRobot(Node):
         if not reply or reply.tool not in ("fetch_item", "end_conversation"):
             return False
         person = self.target()
-        self.wait_speech_done()
+        if reply.tool == "fetch_item":
+            # Set expectations, then start moving during the last sentence instead of standing
+            # silent until the whole "please wait here..." line has played (~5 s saved).
+            before = self.conv.speech_left()
+            self.conv.say("This will take a minute or two.", aside=True)
+            extra = self.conv.speech_left() - before          # that line plays while driving off
+            end = time.time() + 12.0
+            while self.conv.speech_left() > extra + self.move_early_s and time.time() < end and self.sleep(0.1):
+                pass
+        else:
+            self.wait_speech_done()
         self.conv.stop()
         if reply.tool == "fetch_item":                   # item already checked against stock by the engine
             person.item, person.outcome = reply.args["item"], "waiting"
@@ -826,6 +855,7 @@ class SwagRobot(Node):
     def do_picking_up(self) -> None:
         person = self.target()
         item = person.item
+        self.announce(f"Grabbing your {ITEM_WORDS.get(item, item)} now!")
         for attempt in range(1, self.pickup_attempts + 1):
             if self.pick_mode == "arm":
                 r = self.picker.pick(item)
@@ -841,6 +871,7 @@ class SwagRobot(Node):
             if ok:
                 self.robot.held_item = item
                 self.robot.stock[item] -= 1
+                self.announce("Got it! Coming back.")
                 self.fire(Trigger.PICKED_UP)
                 return
         person.fetch_failures += 1
@@ -873,6 +904,18 @@ class SwagRobot(Node):
             if time.time() - last_call[0] > self.recall_s:
                 self.conv.say(call, aside=True)
                 last_call[0] = time.time()
+
+        # They were asked to wait right here: look at their spot first (low, then high) before
+        # spinning around the room.
+        if person.position:
+            self.turn_toward(*person.position)
+            for tilt in self.look_tilts:
+                self.head_home(tilt)
+                until = time.time() + self.search_spot_s / len(self.look_tilts)
+                while self.found is None and time.time() < until and self.sleep(0.1):
+                    pass
+                if self.found is not None:
+                    break
         while self.found is None and time.time() < deadline and not self.shutdown.is_set():
             r = self.sweep(2 * math.pi, recall)                      # smooth turn, nodding, calling their name
             if self.found:
@@ -889,7 +932,14 @@ class SwagRobot(Node):
             if det["distance"] > self.standoff + 0.3:          # they moved: walk up to them first
                 r = self.driver.go_to(det["x"], det["y"], stop_distance=self.standoff)
                 self.log.append("skill", person.id, skill="drive to person", **r)
-            self.turn_toward(det["x"], det["y"])
+            if holding and self.pick_mode == "arm":
+                # Turn straight to the handover pose (arm side toward them: one turn instead of
+                # facing them and then turning 90 deg), keeping the head on them.
+                self.turn_toward(det["x"], det["y"], heading_offset=math.pi / 2)
+                if self.motion_enabled:
+                    self.arm.nudge(head_pan=-math.pi / 2, head_tilt=0.1)
+            else:
+                self.turn_toward(det["x"], det["y"])
             self.fire(Trigger.TARGET_FOUND if holding else Trigger.TARGET_FOUND_NO_ITEM)
             return
         person.outcome = "missed"

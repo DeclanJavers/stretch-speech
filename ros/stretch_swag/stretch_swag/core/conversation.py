@@ -100,6 +100,10 @@ class Conversation:
             return
         self.hearing_until = t + self.hold_s
 
+    def speech_left(self) -> float:
+        """Seconds of the robot's queued speech still to play (an estimate)."""
+        return max(0.0, self.muted_until - self.clock())
+
     def visitor_talking(self) -> bool:
         return self.clock() < self.hearing_until
 
@@ -148,6 +152,7 @@ class Conversation:
 
     def _speak(self, text: str) -> None:
         self.last_spoke_start = self.clock()
+        self.last_sig = None        # a new turn starts: its first heard chunk must not look like "nothing new"
         for sentence in sentences(text):
             duration = self.speaker.say(sentence, self.pid)
             start = max(self.clock(), self.muted_until)

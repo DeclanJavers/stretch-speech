@@ -45,6 +45,30 @@ def test_parse_message():
     assert parse_message(_msg("Hi!", "fetch_item", "not json"), TALK_TOOLS).args == {}
 
 
+def _calls(*calls):
+    return {"content": None, "tool_calls": [{"id": f"c{i}", "function": {"name": n, "arguments": a}}
+                                            for i, (n, a) in enumerate(calls, 1)]}
+
+
+def test_parse_message_keeps_the_action_when_several_tools_come_back():
+    # Claude sometimes says the line and fetches in one reply: the robot must still go.
+    r = parse_message(_calls(("say_to_visitor", '{"text": "Great choice!"}'),
+                             ("fetch_item", '{"item": "pen", "say": "Please wait here while I get your pen."}')),
+                      TALK_TOOLS)
+    assert (r.tool, r.args, r.call_id) == ("fetch_item", {"item": "pen"}, "c2")
+    assert r.speech == "Please wait here while I get your pen."
+    r = parse_message(_calls(("say_to_visitor", '{"text": "Sure, wait here!"}'), ("fetch_item", '{"item": "pen"}')),
+                      TALK_TOOLS)
+    assert (r.tool, r.speech) == ("fetch_item", "Sure, wait here!")        # no "say": use the spoken line
+    r = parse_message(_calls(("say_to_visitor", '{"text": "Bye!"}'), ("end_conversation", "{}")), TALK_TOOLS)
+    assert (r.tool, r.speech) == ("end_conversation", "Bye!")
+    r = parse_message(_calls(("wait_for_visitor", "{}"), ("say_to_visitor", '{"text": "Hi!"}')), TALK_TOOLS)
+    assert (r.tool, r.speech) == (None, "Hi!")                             # speaking beats waiting
+    r = parse_message(_calls(("say_to_visitor", '{"text": "Hi!"}'), ("fetch_item", '{"item": "pen"}')),
+                      ["say_to_visitor"])
+    assert (r.tool, r.speech) == (None, "Hi!")                             # fetch not offered: ignored
+
+
 def test_extract_name():
     assert extract_name("Hey, I'm Sam. What do you have?", False) == "Sam"
     assert extract_name("my name is maria", False) == "Maria"
@@ -170,6 +194,21 @@ def test_ticks_wait_for_a_pause_and_only_call_when_something_changed():
     clock.t += 2.0                                            # long pause: must reply now
     conv.tick()
     assert "wait_for_visitor" not in llm.calls[1][1]
+
+
+def test_every_turn_is_answered_after_the_same_pause():
+    # Deepgram delivers each finished turn as one heard() chunk: turn 2 must not look like
+    # "nothing new" just because it is also the first chunk since the robot spoke.
+    conv, clock, speaker, llm, *_ = _conversation([_msg(None, "say_to_visitor", '{"text": "Hi Jeff!"}'),
+                                                   _msg(None, "say_to_visitor", '{"text": "Sure!"}')])
+    conv.heard("I'm Jeff.")
+    clock.t += 0.6
+    assert conv.tick().speech == "Hi Jeff!"
+    clock.t += 3.0                                            # the robot finished speaking
+    conv.heard("Can I get a pen?")
+    clock.t += 0.6
+    reply = conv.tick()
+    assert reply is not None and reply.speech == "Sure!" and len(llm.calls) == 2
 
 
 def test_fetch_is_spoken_logged_and_mutes_the_mic():
@@ -414,3 +453,40 @@ def test_go_to_does_not_inch_forward_when_the_obstacle_reading_flickers():
     r = d.go_to(2.0, 0.0)
     assert not r["success"] and r["reason"].startswith("blocked")
     assert state["moving_after_block"] == 0
+
+
+def _fake_driver(**kw):
+    from stretch_swag import motion
+
+    class FakeNode:
+        def create_publisher(self, *a, **k):
+            return None
+
+        def create_subscription(self, *a, **k):
+            return None
+
+    return motion.BaseDriver(FakeNode(), **kw)
+
+
+def test_speeding_up_is_gradual_and_stopping_is_immediate():
+    d = _fake_driver()
+    speeds = [d._ramped(0.25, 0.0)[0] for _ in range(12)]
+    assert speeds[0] < 0.05 and speeds == sorted(speeds) and speeds[-1] == 0.25   # ~0.5 s to full speed
+    assert d._ramped(0.0, 0.0) == (0.0, 0.0)                                      # stop at once
+    assert d._ramped(-0.1, 0.0)[0] > -0.05                                        # reversing: from standstill
+
+
+def test_drives_straight_when_nearly_lined_up():
+    from stretch_swag.motion import drive_command
+    v, w = drive_command(2.0, 0.01, 0.0, 0.0, 0.05, 0.3, 0.8)    # 0.3 deg off: no steering wobble
+    assert v > 0 and w == 0.0
+
+
+def test_blocked_right_in_front_of_the_person_counts_as_arrived():
+    d = _fake_driver(safety=lambda: "obstacle 0.55 m ahead (lidar)", blocked_timeout_s=0.5)
+    d.pose = lambda: (0.0, 0.0, 0.0)
+    d._publish = lambda v, w: None
+    r = d.go_to(1.0, 0.0, stop_distance=0.8)                     # 0.2 m short of the stop point: it's them
+    assert r["success"] and r["reason"].startswith("close enough")
+    r = d.go_to(3.0, 0.0, stop_distance=0.8)                     # far from them: a real obstacle
+    assert not r["success"] and r["reason"].startswith("blocked")
