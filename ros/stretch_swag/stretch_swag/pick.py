@@ -131,33 +131,43 @@ class Picker:
         return got
 
     def look_at_table(self, pans=(0.0,), tilt: float = -0.45, need: int | None = None) -> bool:
-        """Markers in view -> self.markers (odom) and self.facing. True once marker `need` (or any) is seen."""
+        """Markers in view -> self.markers (odom) and self.facing. Looks at more pans until every
+        lane's marker has been seen (or the pans run out): the table's direction comes from the line
+        through them, and two markers side by side (~17 cm apart) tilt that line by several degrees
+        per cm of noise, while all three span the table. True once marker `need` (or any) is seen."""
+        all_ids = set(self.marker_ids.values())
+        found: dict[int, list] = {}                      # marker -> its views, over all pans (robot stands still)
         for pan in pans:
             self.arm.move(head_pan=pan, head_tilt=tilt)
             got = self.sample(lambda since: self.markers_seen(since) or None, samples=4)
-            if not got:
-                continue
-            ids = {i for g in got for i in g if i in self.marker_ids.values()}
-            normals, fresh = [], []
-            for i in ids:
-                seen = [g[i] for g in got if i in g]
-                if len(seen) >= 2:
-                    self.markers[i] = (median(s["odom"][0] for s in seen), median(s["odom"][1] for s in seen))
-                    normals.append(math.atan2(sum(math.sin(s["facing"]) for s in seen),
-                                              sum(math.cos(s["facing"]) for s in seen)))
-                    fresh.append(i)
-            pose = self.driver.pose()
-            # one marker: its own pose gives the facing, but the line through several (seen moments
-            # ago) is better
-            facing = table_facing([self.markers[i] for i in fresh], normals if self.facing is None else [], pose[:2] if pose else (0.0, 0.0))
-            if facing is not None:
-                self.facing = facing
-                if self.on_table:
-                    self.on_table(facing)
-            self.log(f"markers seen: {sorted(fresh)}; table faces {math.degrees(self.facing or 0):.1f} deg")
-            if fresh and (need is None or need in fresh):
-                return True
-        return False
+            for g in got:
+                for i, view in g.items():
+                    if i in all_ids:
+                        found.setdefault(i, []).append(view)
+            if all_ids <= {i for i, v in found.items() if len(v) >= 2}:
+                break
+        fresh, normals = [], []
+        for i, seen in found.items():
+            if len(seen) >= 2:
+                self.markers[i] = (median(s["odom"][0] for s in seen), median(s["odom"][1] for s in seen))
+                normals.append(math.atan2(sum(math.sin(s["facing"]) for s in seen),
+                                          sum(math.cos(s["facing"]) for s in seen)))
+                fresh.append(i)
+        pose = self.driver.pose()
+        robot_xy = pose[:2] if pose else (0.0, 0.0)
+        facing = table_facing([self.markers[i] for i in fresh], normals if self.facing is None else [], robot_xy)
+        if facing is not None and len(fresh) < len(all_ids) and self.facing is not None:
+            # only some markers: not good enough to overrule the earlier estimate from all of them
+            self.log(f"markers seen: {sorted(fresh)} (would make the table face {math.degrees(facing):.1f} deg): "
+                     f"keeping {math.degrees(self.facing):.1f} deg from when all were seen")
+            facing = None
+        elif facing is not None:
+            self.log(f"markers seen: {sorted(fresh)}; table faces {math.degrees(facing):.1f} deg")
+        if facing is not None:
+            self.facing = facing
+            if self.on_table:
+                self.on_table(facing)
+        return bool(fresh) and (need is None or need in fresh)
 
     def lane(self, item: str):
         """(marker odom xy, n = unit table -> open side, u = unit along the table) for item's lane."""

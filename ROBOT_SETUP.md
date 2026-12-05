@@ -108,10 +108,10 @@ ros2 run stretch_swag aruco_detect --ros-args -r __node:=lane_markers \
 source ~/ament_ws/install/setup.bash
 ros2 run stretch_swag pick_test pen --ros-args \
     -p table_dir_deg:=180.0 \
-    -p handle_top_m:=0.914 \
+    -p handle_top_m:=0.85 \
     -p grip_depth_m:=0.06 \
-    -p marker_to_edge_m:=0.6 \
-    -p first_slot_m:=0.10 \
+    -p marker_to_edge_m:=0.8 \
+    -p first_slot_m:=0.15 \
     -p slot_pitch_m:=0.17 \
     -p slots:=3 \
     -p grasp_offset_m:=0.0 \
@@ -159,11 +159,11 @@ source ~/ament_ws/install/setup.bash
 ros2 launch stretch_swag robot.launch.py mac_ip:=127.0.0.1 motion:=true \
     pick_mode:=arm \
     table_dir_deg:=180.0 \
-    handle_top_m:=0.914 \
+    handle_top_m:=0.85 \
     grip_depth_m:=0.06 \
-    marker_to_edge_m:=0.6 \
+    marker_to_edge_m:=0.8 \
     marker_mm:=100.0 \
-    first_slot_m:=0.10 \
+    first_slot_m:=0.15 \
     slot_pitch_m:=0.17 \
     grasp_offset_m:=0.0 \
     clearance_m:=0.24
@@ -209,11 +209,11 @@ Use the same table numbers that worked in the pick-up test.
 | `aruco` | stretch | badges only: whose ArUco detector to use |
 | `pick_mode` | mock | `mock`: pause and pretend. `arm`: really pick bags from the lanes |
 | `pickup_s` | 4.0 | mock only: how long the pretend pick takes |
-| `handle_top_m` | 0.89 | **measure:** floor to the top of a standing bag. Use the real height; don't use it to grab lower |
-| `grip_depth_m` | 0.04 | how far below the bag's top the fingertips go before closing. Deeper = more paper in the grip (try 0.06–0.08) |
-| `marker_to_edge_m` | 0.58 | **measure:** the lane marker's face to the table's front edge |
+| `handle_top_m` | 0.89 (this table: **0.85**) | **measure:** floor to the top of a standing bag. Use the real height; don't use it to grab lower |
+| `grip_depth_m` | 0.04 (this table: **0.06**) | how far below the bag's top the fingertips go before closing. Deeper = more paper in the grip (try 0.06–0.08) |
+| `marker_to_edge_m` | 0.58 (this table: **0.8**) | **measure:** the lane marker's face to the table's front edge |
 | `marker_mm` | 100.0 | **measure:** side of the printed marker's black square, in mm |
-| `first_slot_m` | 0.10 | **measure:** table front edge to the middle of a lane's front bag |
+| `first_slot_m` | 0.10 (this table: **0.15**) | **measure:** table front edge to the middle of a lane's front bag |
 | `slot_pitch_m` | 0.17 | **measure:** bag to bag in a lane, middle to middle |
 | `grasp_offset_m` | 0.0 | shifts the grab point toward the robot (+) or away (−) from the bag's middle. Pinched-top bags: 0 |
 | `clearance_m` | 0.24 | how close the robot's centre drives to the table edge before turning side-on (at least 0.18 so it can turn) |
@@ -241,7 +241,7 @@ Use the same table numbers that worked in the pick-up test.
 |---|---|---|
 | `GRASP_DZ` | −0.136 m | fingertips are this far below the lift's reading |
 | `LIFT_MAX` | 1.08 m | highest lift position used, so bag tops above about 0.90 m can't be gripped |
-| `GRASP_OPEN` | 0.5 | gripper opening before reaching |
+| `GRASP_OPEN` | 1.5 | gripper opening before reaching (more than any gripper can do: the driver opens it to this robot's maximum, reads ~1.09) |
 | `GRASP_CLOSE` | −0.4 | gripper close command; past fully closed, so it squeezes until the paper stops it |
 
 ---
