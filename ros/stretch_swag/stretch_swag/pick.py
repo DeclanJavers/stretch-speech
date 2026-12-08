@@ -44,7 +44,9 @@ GRASP_OPEN = 1.5
 # Close all the way (the driver clamps to the gripper's limit: ~-0.37 rad real, ~-0.21 MuJoCo). With
 # nothing between them the fingers get there; on a bag's paper / rope they stop around 0 or above.
 GRASP_CLOSE = -0.4
-GRIPPER_IS_OPEN = 0.3       # reading above this = open
+# reading above this = open. Robots differ in how far it goes (one Stretch 3 opens to ~1.09, another
+# to ~0.24); fully closed is ~-0.37, and closed on a bag's paper ~0, so 0.1 means "clearly opened"
+GRIPPER_IS_OPEN = 0.1
 HOLDING_ABOVE = -0.12        # finger angle (rad): stopped above this = something between the fingers
 READY = {"lift": 0.95, "arm": 0.0, "yaw": 0.0, "pitch": -1.57, "roll": 1.57, "gripper": GRASP_OPEN}
 LOOK_AHEAD = {"head_pan": 0.0, "head_tilt": -0.1}          # head straight ahead at face height
